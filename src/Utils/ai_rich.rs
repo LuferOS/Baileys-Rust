@@ -1,5 +1,4 @@
-use crate::proto::message::FutureProofMessage;
-use crate::proto::{AiRichResponseMessage, AiRichResponseUnifiedResponse, ContextInfo, Message, MessageContextInfo};
+use crate::proto::{AiRichResponseMessage, AiRichResponseUnifiedResponse, Message, MessageContextInfo};
 use serde_json::{json, Value};
 
 pub const DEFAULT_AI_BOT_JID: &str = "13135550002@s.whatsapp.net";
@@ -173,14 +172,13 @@ impl AiRichBuilder {
         let payload_bytes = serde_json::to_vec(&self.build_payload_value()).unwrap_or_default();
         let rich = AiRichResponseMessage {
             message_type: Some(1),
-            unified_response: Some(AiRichResponseUnifiedResponse { data: Some(payload_bytes), ..Default::default() }),
+            unified_response: Some(AiRichResponseUnifiedResponse { data: Some(payload_bytes) }),
             ..Default::default()
         };
         Message {
             message_context_info: Some(MessageContextInfo {
-                
                 ..Default::default()
-            }.into()),
+            }),
             rich_response_message: Some(rich.into()),
             ..Default::default()
         }

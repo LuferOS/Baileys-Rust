@@ -547,7 +547,7 @@ pub async fn upload_media_to_server(
     }
 
     let encoded_token = encode_base64_encoded_string_for_upload(file_enc_sha256_b64);
-    let file_bytes = fs::read(file_path).await?;
+    let file_bytes = bytes::Bytes::from(fs::read(file_path).await?);
     let client = build_http_client(timeout_ms)?;
 
     let mut header_map = HeaderMap::new();
@@ -577,6 +577,9 @@ pub async fn upload_media_to_server(
             .await;
 
         if let Ok(r) = resp {
+            if !r.status().is_success() {
+                continue;
+            }
             if let Ok(parsed) = r.json::<RawMediaUploadResult>().await {
                 if parsed.url.is_some() || parsed.direct_path.is_some() {
                     return Ok(MediaUploadResponse {
@@ -856,6 +859,18 @@ mod tests {
             decrypt_media_bytes(&tampered, &enc.media_key, MediaType::Image),
             Err(MediaError::InvalidMac)
         ));
+
+        assert_eq!(
+            MediaType::ChatWallpaper.path(),
+            Some("/mms/chat-wallpaper-image")
+        );
+        assert_eq!(MediaType::ChatWallpaper.hkdf_key(), "Chat Wallpaper");
+        let wp_bytes = b"custom-chat-wallpaper-png-bytes".to_vec();
+        let wp_enc = encrypt_media_bytes(&wp_bytes, MediaType::ChatWallpaper).unwrap();
+        let wp_dec =
+            decrypt_media_bytes(&wp_enc.encrypted, &wp_enc.media_key, MediaType::ChatWallpaper)
+                .unwrap();
+        assert_eq!(wp_dec, wp_bytes);
     }
 
     #[tokio::test]

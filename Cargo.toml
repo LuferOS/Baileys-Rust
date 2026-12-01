@@ -34,6 +34,7 @@ x25519-dalek = { version = "2", features = ["static_secrets"] }
 
 [build-dependencies]
 prost-build = "0.13"
+protox = "0.7"
 
 [profile.release]
 opt-level = 3

@@ -212,14 +212,11 @@ fn generate_message_secret() -> Vec<u8> {
 
 pub fn attach_experimental_context(mut msg: Message) -> Message {
     if msg.message_context_info.is_none() {
-        msg.message_context_info = Some(
-            MessageContextInfo {
-                device_list_metadata_version: Some(2),
-                message_secret: Some(generate_message_secret()),
-                ..Default::default()
-            }
-            .into(),
-        );
+        msg.message_context_info = Some(MessageContextInfo {
+            device_list_metadata_version: Some(2),
+            message_secret: Some(generate_message_secret()),
+            ..Default::default()
+        });
     }
     msg
 }
@@ -269,8 +266,7 @@ pub fn build_interactive_proto(input: &InteractiveInput) -> InteractiveMessage {
                 buttons,
                 message_params_json: input.message_params_json.clone(),
                 message_version: Some(1),
-            }
-            .into(),
+            },
         )),
         ..Default::default()
     }
@@ -333,8 +329,7 @@ pub fn build_carousel_message(
                 cards: card_protos,
                 message_version: Some(1),
                 carousel_card_type: Some(CAROUSEL_HSCROLL_CARDS),
-            }
-            .into(),
+            },
         )),
         ..Default::default()
     };
@@ -435,7 +430,7 @@ pub fn build_rich_response_message(input: &RichResponseInput) -> Message {
     })
 }
 
-fn unwrap_future_proof<'a>(msg: &'a Message) -> &'a Message {
+fn unwrap_future_proof(msg: &Message) -> &Message {
     if let Some(ref vo) = msg.view_once_message {
         let inner: &FutureProofMessage = Borrow::borrow(vo);
         if let Some(ref m) = inner.message {

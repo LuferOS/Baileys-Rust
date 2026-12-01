@@ -1317,7 +1317,7 @@ pub fn process_sync_action(
     {
         events.push(SyncActionEvent::SettingLocale(locale.to_string()));
     } else if let Some(tf) = action.and_then(|a| a.time_format_action.as_ref()) {
-        events.push(SyncActionEvent::SettingTimeFormat(tf.clone()));
+        events.push(SyncActionEvent::SettingTimeFormat(*tf));
     } else if let Some(pn_for_lid) = action.and_then(|a| a.pn_for_lid_chat_action.as_ref()) {
         if let (Some(lid), Some(pn)) = (id, pn_for_lid.pn_jid.as_deref().filter(|s| !s.is_empty()))
         {
@@ -1327,7 +1327,7 @@ pub fn process_sync_action(
             }));
         }
     } else if let Some(relay) = action.and_then(|a| a.privacy_setting_relay_all_calls.as_ref()) {
-        events.push(SyncActionEvent::SettingRelayAllCalls(relay.clone()));
+        events.push(SyncActionEvent::SettingRelayAllCalls(*relay));
     } else if let Some(sp) = action.and_then(|a| a.status_privacy.as_ref()) {
         events.push(SyncActionEvent::SettingStatusPrivacy(sp.clone()));
     } else if let Some(lock_chat) = action.and_then(|a| a.lock_chat_action.as_ref()) {
@@ -1340,7 +1340,7 @@ pub fn process_sync_action(
     } else if let Some(dlp) = action
         .and_then(|a| a.privacy_setting_disable_link_previews_action.as_ref())
     {
-        events.push(SyncActionEvent::SettingDisableLinkPreviews(dlp.clone()));
+        events.push(SyncActionEvent::SettingDisableLinkPreviews(*dlp));
     } else if let Some(notif_setting) = action
         .and_then(|a| a.notification_activity_setting_action.as_ref())
         .and_then(|n| n.notification_activity_setting)

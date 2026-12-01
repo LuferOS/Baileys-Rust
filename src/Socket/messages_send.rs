@@ -1,17 +1,19 @@
 use super::socket::{SocketError, WaSocket};
-use crate::defaults::DEFAULT_CACHE_TTL_USER_DEVICES;
+use crate::defaults::{MediaType, DEFAULT_CACHE_TTL_USER_DEVICES};
 use crate::proto::message::{
-    AudioMessage, DeviceSentMessage, SenderKeyDistributionMessage as ProtoSkdm, VideoMessage,
+    protocol_message, AudioMessage, DeviceSentMessage, ProtocolMessage,
+    SenderKeyDistributionMessage as ProtoSkdm, VideoMessage,
 };
 use crate::proto::{AdvSignedDeviceIdentity, Message};
 use crate::signal::{LibSignalRepository, SignalError};
 use crate::types::{LidMapping, MessageCipherType, USyncDeviceEntry, WaMessage, WaMessageKey};
 use crate::utils::{
     aggregate_message_keys_not_from_me, encode_newsletter_message, encode_signed_device_identity,
-    encode_wa_message, extract_device_jids, generate_message_id_v2, generate_participant_hash_v2,
-    generate_wa_message, normalize_message_content, parse_e2e_sessions, unix_timestamp_seconds,
-    AnyMessageContent, AuthStateError, MessageGenerationError, MessageGenerationOptions,
-    MultiFileAuthState, SignalUtilsError,
+    encode_wa_message, encrypted_stream, extract_device_jids, generate_message_id_v2,
+    generate_participant_hash_v2, generate_wa_message, normalize_message_content,
+    parse_e2e_sessions, unix_timestamp_seconds, upload_media_to_server, AnyMessageContent,
+    AuthStateError, ChatThemeInput, ChatThemeWallpaperInput, MediaError, MessageGenerationError,
+    MessageGenerationOptions, MultiFileAuthState, SignalUtilsError, WaMediaUpload,
 };
 use crate::wa_binary::{
     are_jids_same_user, get_binary_node_child, get_binary_node_children, is_hosted_lid_user,
@@ -20,6 +22,7 @@ use crate::wa_binary::{
     STORIES_JID, S_WHATSAPP_NET,
 };
 use crate::wa_usync::{USyncQuery, USyncUser};
+use base64::{engine::general_purpose::STANDARD as BASE64, Engine};
 use prost::Message as ProstMessage;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -44,6 +47,8 @@ pub enum MessagesSendError {
     AuthState(#[from] AuthStateError),
     #[error("message generation error: {0}")]
     MessageGeneration(#[from] MessageGenerationError),
+    #[error("media error: {0}")]
+    Media(#[source] Box<MediaError>),
     #[error("not authenticated: missing own jid")]
     NotAuthenticated,
     #[error("invalid jid: {0}")]
@@ -56,6 +61,12 @@ pub enum MessagesSendError {
     AllEncryptionsFailed,
     #[error("json error: {0}")]
     Json(#[from] serde_json::Error),
+}
+
+impl From<MediaError> for MessagesSendError {
+    fn from(err: MediaError) -> Self {
+        Self::Media(Box::new(err))
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -191,6 +202,14 @@ pub fn get_media_type(message: &Message) -> &'static str {
     }
     if message.group_invite_message.is_some() {
         return "url";
+    }
+    if let Some(ref proto) = message.protocol_message {
+        let inner: &ProtocolMessage = Borrow::borrow(proto);
+        if inner.chat_theme_setting.is_some()
+            || inner.r#type == Some(protocol_message::Type::ChatThemeSetting as i32)
+        {
+            return "chat_theme";
+        }
     }
     ""
 }
@@ -839,7 +858,8 @@ impl MessagesSocket {
         let mut binary_node_content: Vec<BinaryNode> = Vec::new();
         let mut extra_attrs = BinaryNodeAttributes::new();
 
-        let media_type = get_media_type(message);
+        let normalized = normalize_message_content(message);
+        let media_type = get_media_type(&normalized);
         if !media_type.is_empty() {
             extra_attrs.insert("mediatype".to_string(), media_type.to_string());
         }
@@ -863,7 +883,6 @@ impl MessagesSocket {
             return Ok(msg_id);
         }
 
-        let normalized = normalize_message_content(message);
         if normalized.pin_in_chat_message.is_some() || normalized.reaction_message.is_some() {
             extra_attrs.insert("decrypt-fail".to_string(), "hide".to_string());
         }
@@ -1057,10 +1076,12 @@ impl MessagesSocket {
                 };
 
                 self.assert_sessions(&sender_key_recipients, false).await?;
+                let mut skdm_extra_attrs = extra_attrs.clone();
+                skdm_extra_attrs.remove("mediatype");
                 let res = encrypt_participant_nodes(
                     &sender_key_recipients,
                     &sender_key_msg,
-                    &extra_attrs,
+                    &skdm_extra_attrs,
                     None,
                     &me_id,
                     me_lid.as_deref(),
@@ -1344,6 +1365,7 @@ impl MessagesSocket {
             .await
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub async fn send_webview(
         &self,
         jid: &str,
@@ -1410,6 +1432,166 @@ impl MessagesSocket {
             .add_html_section(html, Vec::new());
         self.send_ai_rich(jid, &builder, options).await
     }
+
+    pub async fn send_chat_theme_setting(
+        &self,
+        jid: &str,
+        setting: ChatThemeInput,
+    ) -> Result<WaMessage, MessagesSendError> {
+        self.send_message(
+            jid,
+            AnyMessageContent::ChatTheme(setting),
+            MessageGenerationOptions::default(),
+        )
+        .await
+    }
+
+    pub async fn set_chat_theme(
+        &self,
+        jid: &str,
+        color_scheme_id: &str,
+    ) -> Result<WaMessage, MessagesSendError> {
+        self.send_chat_theme_setting(jid, ChatThemeInput::preset(color_scheme_id))
+            .await
+    }
+
+    pub async fn set_group_theme(
+        &self,
+        group_jid: &str,
+        color_scheme_id: &str,
+    ) -> Result<WaMessage, MessagesSendError> {
+        self.set_chat_theme(group_jid, color_scheme_id).await
+    }
+
+    pub async fn set_chat_theme_color(
+        &self,
+        jid: &str,
+        background_light_argb: u32,
+        background_dark_argb: Option<u32>,
+        doodle_enabled: bool,
+        color_scheme_id: Option<&str>,
+    ) -> Result<WaMessage, MessagesSendError> {
+        let mut setting = ChatThemeInput {
+            color_scheme_id: color_scheme_id.map(str::to_string),
+            wallpaper: Some(ChatThemeWallpaperInput::SolidColor {
+                background_light_argb,
+                background_dark_argb,
+                is_doodle_enabled: Some(doodle_enabled),
+                doodle_light_argb: None,
+                doodle_dark_argb: None,
+            }),
+            ..Default::default()
+        };
+        if setting.color_scheme_id.is_none() {
+            setting.color_scheme_id = Some(crate::utils::chat_themes::DEFAULT.to_string());
+        }
+        self.send_chat_theme_setting(jid, setting).await
+    }
+
+    pub async fn set_group_theme_color(
+        &self,
+        group_jid: &str,
+        background_light_argb: u32,
+        background_dark_argb: Option<u32>,
+        doodle_enabled: bool,
+        color_scheme_id: Option<&str>,
+    ) -> Result<WaMessage, MessagesSendError> {
+        self.set_chat_theme_color(
+            group_jid,
+            background_light_argb,
+            background_dark_argb,
+            doodle_enabled,
+            color_scheme_id,
+        )
+        .await
+    }
+
+    pub async fn set_chat_stock_wallpaper(
+        &self,
+        jid: &str,
+        stock_image_id: &str,
+        dim_level: Option<f32>,
+        color_scheme_id: Option<&str>,
+    ) -> Result<WaMessage, MessagesSendError> {
+        let mut setting = ChatThemeInput::stock_image(stock_image_id, dim_level);
+        if let Some(id) = color_scheme_id {
+            setting = setting.with_color_scheme(id);
+        }
+        self.send_chat_theme_setting(jid, setting).await
+    }
+
+    pub async fn set_chat_animated_wallpaper(
+        &self,
+        jid: &str,
+        animated_wallpaper_id: &str,
+        dim_level: Option<f32>,
+        color_scheme_id: Option<&str>,
+    ) -> Result<WaMessage, MessagesSendError> {
+        let mut setting = ChatThemeInput::animated(animated_wallpaper_id, dim_level);
+        if let Some(id) = color_scheme_id {
+            setting = setting.with_color_scheme(id);
+        }
+        self.send_chat_theme_setting(jid, setting).await
+    }
+
+    pub async fn set_chat_wallpaper(
+        &self,
+        jid: &str,
+        media: WaMediaUpload,
+        dim_level: Option<f32>,
+        color_scheme_id: Option<&str>,
+    ) -> Result<WaMessage, MessagesSendError> {
+        let enc = encrypted_stream(&media, MediaType::ChatWallpaper, false).await?;
+        let file_enc_b64 = BASE64.encode(&enc.file_enc_sha256);
+        let upload_res = upload_media_to_server(
+            &enc.enc_file_path,
+            MediaType::ChatWallpaper,
+            &file_enc_b64,
+            self,
+            &[],
+            &HashMap::new(),
+            None,
+        )
+        .await;
+        let _ = tokio::fs::remove_file(&enc.enc_file_path).await;
+        if let Some(ref orig_path) = enc.original_file_path {
+            let _ = tokio::fs::remove_file(orig_path).await;
+        }
+        let upload = upload_res?;
+
+        let setting = ChatThemeInput {
+            color_scheme_id: color_scheme_id.map(str::to_string),
+            wallpaper: Some(ChatThemeWallpaperInput::CustomImage {
+                direct_path: upload.direct_path,
+                media_key: enc.media_key,
+                file_enc_sha256: enc.file_enc_sha256,
+                file_sha256: enc.file_sha256,
+                dim_level,
+            }),
+            ..Default::default()
+        };
+        self.send_chat_theme_setting(jid, setting).await
+    }
+
+    pub async fn set_group_wallpaper(
+        &self,
+        group_jid: &str,
+        media: WaMediaUpload,
+        dim_level: Option<f32>,
+        color_scheme_id: Option<&str>,
+    ) -> Result<WaMessage, MessagesSendError> {
+        self.set_chat_wallpaper(group_jid, media, dim_level, color_scheme_id)
+            .await
+    }
+
+    pub async fn clear_chat_theme(&self, jid: &str) -> Result<WaMessage, MessagesSendError> {
+        self.send_chat_theme_setting(jid, ChatThemeInput::clear())
+            .await
+    }
+
+    pub async fn clear_group_theme(&self, group_jid: &str) -> Result<WaMessage, MessagesSendError> {
+        self.clear_chat_theme(group_jid).await
+    }
 }
 
 #[cfg(test)]
@@ -1431,7 +1613,7 @@ mod tests {
         assert_eq!(get_media_type(&text_msg), "");
 
         let react_msg = Message {
-            reaction_message: Some(ReactionMessage::default().into()),
+            reaction_message: Some(ReactionMessage::default()),
             ..Default::default()
         };
         assert_eq!(get_message_type(&react_msg), "reaction");
@@ -1454,6 +1636,25 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(get_media_type(&ptt_msg), "ptt");
+
+        let theme_msg = crate::utils::build_chat_theme_protocol_message(
+            crate::utils::build_chat_theme_setting(ChatThemeInput::preset("theme_teal_id")),
+        );
+        assert_eq!(get_media_type(&theme_msg), "chat_theme");
+        assert_eq!(get_message_type(&theme_msg), "media");
+
+        let wrapped_theme = Message {
+            ephemeral_message: Some(
+                crate::proto::message::FutureProofMessage {
+                    message: Some(theme_msg.into()),
+                }
+                .into(),
+            ),
+            ..Default::default()
+        };
+        let norm_wrapped = normalize_message_content(&wrapped_theme);
+        assert_eq!(get_media_type(&norm_wrapped), "chat_theme");
+        assert_eq!(get_message_type(&wrapped_theme), "media");
     }
 
     #[test]

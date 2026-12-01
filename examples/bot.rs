@@ -163,11 +163,13 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     loop {
         let auth = Arc::new(use_multi_file_auth_state(auth_dir).await?);
-        let mut config = SocketConfig::default();
-        config.version = wa_ver.version;
-        config.browser = Browsers::macos("Chrome");
+        let config = SocketConfig {
+            version: wa_ver.version,
+            browser: Browsers::macos("Chrome"),
+            ..Default::default()
+        };
 
-        let socket = WaSocket::connect(config, auth.creds.clone()).await?;
+        let socket = WaSocket::new(config, auth.creds.clone());
         let signal_repo = Arc::new(LibSignalRepository::new(Arc::clone(&auth), None));
         let messages = Arc::new(MessagesSocket::new(
             socket,
@@ -178,6 +180,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
         let mut socket_rx = messages.socket.subscribe();
         let mut recv_rx = recv.subscribe();
+        messages.socket.start().await?;
 
         let msg_sock = Arc::clone(&messages);
         let counter = Arc::clone(&msg_counter);

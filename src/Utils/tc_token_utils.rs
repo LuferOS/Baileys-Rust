@@ -160,7 +160,9 @@ pub async fn build_tc_token_from_jid(
     lid_mapping: &LidMappingStore,
 ) -> Option<Vec<BinaryNode>> {
     let storage_jid = resolve_tc_token_jid(jid, lid_mapping).await;
-    let data = auth.get_keys("tctoken", &[storage_jid.clone()]).await;
+    let data = auth
+        .get_keys("tctoken", std::slice::from_ref(&storage_jid))
+        .await;
     let entry = data
         .get(&storage_jid)
         .and_then(|v| v.as_ref())
@@ -240,7 +242,9 @@ pub async fn store_tc_tokens_from_iq_result(
         }
 
         let storage_jid = resolve_tc_token_jid(&raw_jid, lid_mapping).await;
-        let existing_data = auth.get_keys("tctoken", &[storage_jid.clone()]).await;
+        let existing_data = auth
+            .get_keys("tctoken", std::slice::from_ref(&storage_jid))
+            .await;
         let existing_entry = existing_data
             .get(&storage_jid)
             .and_then(|v| v.as_ref())

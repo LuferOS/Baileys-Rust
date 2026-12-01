@@ -623,8 +623,8 @@ fn append_event(
                     apply_message_update(&mut message, &prior_upd);
                 }
 
-                if data.history_sets.messages.contains_key(&key) {
-                    data.history_sets.messages.insert(key, message);
+                if let Some(slot) = data.history_sets.messages.get_mut(&key) {
+                    *slot = message;
                 } else {
                     let prev_notify = data
                         .message_upserts

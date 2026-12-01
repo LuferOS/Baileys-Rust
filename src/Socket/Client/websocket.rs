@@ -145,9 +145,11 @@ impl WebSocketClient {
             request.headers_mut().insert(name, value);
         }
 
-        let mut ws_cfg = WebSocketConfig::default();
-        ws_cfg.write_buffer_size = 0;
-        ws_cfg.max_write_buffer_size = 256 * 1024;
+        let ws_cfg = WebSocketConfig {
+            write_buffer_size: 0,
+            max_write_buffer_size: 256 * 1024,
+            ..Default::default()
+        };
 
         let connect_dur = Duration::from_millis(self.config.connect_timeout_ms);
         let ws_result = timeout(
@@ -161,7 +163,7 @@ impl WebSocketClient {
             Ok(Err(e)) => {
                 self.state
                     .store(SocketReadyState::Closed as u8, Ordering::SeqCst);
-                return Err(WebSocketError::Tungstenite(e));
+                return Err(WebSocketError::from(e));
             }
             Err(_) => {
                 self.state
@@ -232,6 +234,7 @@ impl WebSocketClient {
                 }
 
                 if let Some(err) = failed {
+                    write_state.store(SocketReadyState::Closed as u8, Ordering::SeqCst);
                     let _ = write_event_tx.send(WebSocketEvent::Error(err));
                     break;
                 }
@@ -239,6 +242,7 @@ impl WebSocketClient {
                     break;
                 }
                 if let Err(err) = write.flush().await {
+                    write_state.store(SocketReadyState::Closed as u8, Ordering::SeqCst);
                     let _ = write_event_tx.send(WebSocketEvent::Error(err.to_string()));
                     break;
                 }
@@ -247,6 +251,7 @@ impl WebSocketClient {
 
         let read_state = Arc::clone(&self.state);
         tokio::spawn(async move {
+            let mut closed_notified = false;
             while let Some(item) = read.next().await {
                 match item {
                     Ok(Message::Binary(data)) => {
@@ -265,6 +270,7 @@ impl WebSocketClient {
                         read_state.store(SocketReadyState::Closed as u8, Ordering::SeqCst);
                         let reason = frame.map(|f| f.reason.to_string());
                         let _ = event_tx.send(WebSocketEvent::Close(reason));
+                        closed_notified = true;
                         break;
                     }
                     Ok(Message::Frame(_)) => {}
@@ -272,11 +278,15 @@ impl WebSocketClient {
                         read_state.store(SocketReadyState::Closed as u8, Ordering::SeqCst);
                         let _ = event_tx.send(WebSocketEvent::Error(err.to_string()));
                         let _ = event_tx.send(WebSocketEvent::Close(Some(err.to_string())));
+                        closed_notified = true;
                         break;
                     }
                 }
             }
             read_state.store(SocketReadyState::Closed as u8, Ordering::SeqCst);
+            if !closed_notified {
+                let _ = event_tx.send(WebSocketEvent::Close(Some("EOF".to_string())));
+            }
         });
 
         self.cmd_tx = Some(cmd_tx);

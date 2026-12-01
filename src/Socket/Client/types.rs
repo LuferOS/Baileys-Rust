@@ -34,11 +34,17 @@ pub enum WebSocketEvent {
 #[derive(Debug, Error)]
 pub enum WebSocketError {
     #[error("websocket error: {0}")]
-    Tungstenite(#[from] tokio_tungstenite::tungstenite::Error),
+    Tungstenite(#[source] Box<tokio_tungstenite::tungstenite::Error>),
     #[error("invalid header name: {0}")]
     InvalidHeaderName(String),
     #[error("invalid header value: {0}")]
     InvalidHeaderValue(String),
     #[error("connection timed out")]
     Timeout,
+}
+
+impl From<tokio_tungstenite::tungstenite::Error> for WebSocketError {
+    fn from(err: tokio_tungstenite::tungstenite::Error) -> Self {
+        Self::Tungstenite(Box::new(err))
+    }
 }

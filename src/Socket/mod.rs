@@ -8,6 +8,7 @@ pub mod messages_recv;
 pub mod messages_send;
 pub mod mex;
 pub mod newsletter;
+#[allow(clippy::module_inception)]
 pub mod socket;
 pub mod subbots;
 pub mod usync;

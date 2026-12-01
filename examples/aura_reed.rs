@@ -257,25 +257,19 @@ pub async fn run_aura(cfg: AuraConfig) -> Result<(), Box<dyn std::error::Error>>
         let auth = Arc::new(use_multi_file_auth_state(&cfg.auth_dir).await?);
         let registered = auth.creds.registered;
 
-        let mut config = SocketConfig::default();
-        config.version = wa_version;
-        config.browser = Browsers::macos("Chrome");
-        config.mark_online_on_connect = true;
-        config.connect_timeout_ms = 8_000;
-        config.default_query_timeout_ms = 8_000;
+        let pairing_mode = cfg.pair_phone.as_ref().is_some_and(|p| !p.is_empty());
 
-        let socket = match WaSocket::connect(config, auth.creds.clone()).await {
-            Ok(s) => s,
-            Err(err) => {
-                ctx.debug
-                    .record_error("connect", format!("{}", err))
-                    .await;
-                tokio::time::sleep(Duration::from_millis(backoff_ms)).await;
-                backoff_ms = (backoff_ms * 2).min(5_000);
-                continue;
-            }
+        let config = SocketConfig {
+            version: wa_version,
+            browser: Browsers::macos("Chrome"),
+            mark_online_on_connect: true,
+            generate_qr: !pairing_mode,
+            connect_timeout_ms: 8_000,
+            default_query_timeout_ms: 8_000,
+            ..Default::default()
         };
 
+        let socket = WaSocket::new(config, auth.creds.clone());
         let signal_repo = Arc::new(LibSignalRepository::new(Arc::clone(&auth), None));
         let messages = Arc::new(MessagesSocket::new(
             socket,
@@ -287,39 +281,6 @@ pub async fn run_aura(cfg: AuraConfig) -> Result<(), Box<dyn std::error::Error>>
         let mut socket_rx = messages.socket.subscribe();
         let mut recv_rx = recv.subscribe();
         let activated = Arc::new(AtomicBool::new(false));
-
-        if registered {
-            let msg_ref = Arc::clone(&messages);
-            let ctx_ref = Arc::clone(&ctx);
-            let act_ref = Arc::clone(&activated);
-            let dir_ref = cfg.auth_dir.clone();
-            tokio::spawn(async move {
-                for _ in 0..40 {
-                    if msg_ref.socket.is_open() {
-                        activate_session(&msg_ref, &ctx_ref, &act_ref, &dir_ref, connect_started).await;
-                        return;
-                    }
-                    tokio::time::sleep(Duration::from_millis(50)).await;
-                }
-                activate_session(&msg_ref, &ctx_ref, &act_ref, &dir_ref, connect_started).await;
-            });
-        } else if let Some(ref phone) = cfg.pair_phone {
-            if !phone.is_empty() {
-                let msg_ref = Arc::clone(&messages);
-                let phone_clone = phone.clone();
-                tokio::spawn(async move {
-                    tokio::time::sleep(Duration::from_millis(400)).await;
-                    if let Ok(code) = msg_ref.socket.request_pairing_code(&phone_clone, None).await {
-                        let formatted = if code.len() == 8 {
-                            format!("{}-{}", &code[..4], &code[4..])
-                        } else {
-                            code
-                        };
-                        println!("\nPairing Code: {}\n", formatted);
-                    }
-                });
-            }
-        }
 
         let msg_sock = Arc::clone(&messages);
         let ctx_ref = Arc::clone(&ctx);
@@ -364,6 +325,12 @@ pub async fn run_aura(cfg: AuraConfig) -> Result<(), Box<dyn std::error::Error>>
                             });
                         }
                     }
+                    Ok(RecvEvent::BadAck { key, error }) => {
+                        ctx_ref
+                            .debug
+                            .record_error("bad_ack", format!("id={:?} error={}", key.id, error))
+                            .await;
+                    }
                     Ok(_) => {}
                     Err(RecvError::Lagged(skipped)) => {
                         ctx_ref.debug.recv_lagged.fetch_add(skipped, Ordering::Relaxed);
@@ -377,7 +344,43 @@ pub async fn run_aura(cfg: AuraConfig) -> Result<(), Box<dyn std::error::Error>>
             }
         });
 
-        let pairing_mode = cfg.pair_phone.as_ref().is_some_and(|p| !p.is_empty());
+        if let Err(err) = messages.socket.start().await {
+            recv_task.abort();
+            ctx.debug
+                .record_error("connect", format!("{}", err))
+                .await;
+            tokio::time::sleep(Duration::from_millis(backoff_ms)).await;
+            backoff_ms = (backoff_ms * 2).min(5_000);
+            continue;
+        }
+
+        if registered {
+            let msg_ref = Arc::clone(&messages);
+            let ctx_ref = Arc::clone(&ctx);
+            let act_ref = Arc::clone(&activated);
+            let dir_ref = cfg.auth_dir.clone();
+            tokio::spawn(async move {
+                if msg_ref.socket.is_open() {
+                    activate_session(&msg_ref, &ctx_ref, &act_ref, &dir_ref, connect_started).await;
+                }
+            });
+        } else if let Some(ref phone) = cfg.pair_phone {
+            if !phone.is_empty() {
+                let msg_ref = Arc::clone(&messages);
+                let phone_clone = phone.clone();
+                tokio::spawn(async move {
+                    if let Ok(code) = msg_ref.socket.request_pairing_code(&phone_clone, None).await {
+                        let formatted = if code.len() == 8 {
+                            format!("{}-{}", &code[..4], &code[4..])
+                        } else {
+                            code
+                        };
+                        println!("\nPairing Code: {}\n", formatted);
+                    }
+                });
+            }
+        }
+
         let mut reconnect = true;
 
         loop {

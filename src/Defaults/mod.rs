@@ -87,6 +87,7 @@ pub enum MediaType {
     PaymentBgImage,
     Ptv,
     BizCoverPhoto,
+    ChatWallpaper,
 }
 
 impl MediaType {
@@ -100,6 +101,7 @@ impl MediaType {
             MediaType::MdAppState => Some(""),
             MediaType::MdMsgHist => Some("/mms/md-app-state"),
             MediaType::BizCoverPhoto => Some("/pps/biz-cover-photo"),
+            MediaType::ChatWallpaper => Some("/mms/chat-wallpaper-image"),
             _ => None,
         }
     }
@@ -118,6 +120,7 @@ impl MediaType {
             MediaType::MdMsgHist => "History",
             MediaType::MdAppState => "App State",
             MediaType::PaymentBgImage => "Payment Background",
+            MediaType::ChatWallpaper => "Chat Wallpaper",
         }
     }
 }

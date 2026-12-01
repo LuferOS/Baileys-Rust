@@ -8,24 +8,19 @@ use crate::proto::message::{protocol_message, ProtocolMessage};
 use crate::proto::{web_message_info, AdvSignedDeviceIdentity, Message};
 use crate::types::{LidMapping, WaMessage, WaMessageKey};
 use crate::utils::{
-    aes_decrypt_ctr, aes_encrypt_gcm, build_ack_stanza, decode_message_node, decrypt_message_node,
-    derive_pairing_code_key, encode_big_endian, encode_signed_device_identity,
-    extract_addressing_context, extract_e2e_session_from_retry_receipt, get_next_pre_keys,
-    get_next_pre_keys_node, hkdf, unix_timestamp_seconds, xmpp_pre_key, xmpp_signed_pre_key,
-    CryptoError, Curve, DecodeMessageError, NackReason, SignalUtilsError, MISSING_KEYS_ERROR_TEXT,
-    NO_MESSAGE_FOUND_ERROR_TEXT, SERVER_ERROR_MESSAGE_ACCOUNT_RESTRICTION,
-    SERVER_ERROR_SMAX_INVALID,
+    build_ack_stanza, decode_message_node, decrypt_message_node, encode_big_endian,
+    encode_signed_device_identity, extract_addressing_context,
+    extract_e2e_session_from_retry_receipt, get_next_pre_keys, get_next_pre_keys_node,
+    unix_timestamp_seconds, xmpp_pre_key, xmpp_signed_pre_key, CryptoError, DecodeMessageError,
+    NackReason, SignalUtilsError, MISSING_KEYS_ERROR_TEXT, NO_MESSAGE_FOUND_ERROR_TEXT,
 };
 use crate::wa_binary::{
     are_jids_same_user, get_all_binary_node_children, get_binary_node_child,
-    get_binary_node_child_buffer, get_binary_node_child_string, get_binary_node_child_uint,
-    get_binary_node_children, is_jid_group, is_jid_newsletter, is_jid_status_broadcast,
-    is_lid_user, is_pn_user, jid_decode, jid_normalized_user, BinaryNode, BinaryNodeAttributes,
-    BinaryNodeData, S_WHATSAPP_NET,
+    get_binary_node_child_string, get_binary_node_child_uint, get_binary_node_children,
+    is_jid_group, is_jid_newsletter, is_jid_status_broadcast, is_lid_user, is_pn_user, jid_decode,
+    jid_normalized_user, BinaryNode, BinaryNodeAttributes, BinaryNodeData, S_WHATSAPP_NET,
 };
-use base64::{engine::general_purpose::STANDARD as BASE64, Engine};
 use prost::Message as ProstMessage;
-use rand::{rngs::OsRng, RngCore};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -69,6 +64,7 @@ pub struct WaCallEvent {
 }
 
 #[derive(Debug, Clone)]
+#[allow(clippy::large_enum_variant)]
 pub enum RecvEvent {
     MessageUpsert {
         message: WaMessage,
@@ -86,6 +82,12 @@ pub enum RecvEvent {
         timestamp: Option<u64>,
     },
     Call(WaCallEvent),
+    MessageAck {
+        key: WaMessageKey,
+        status: i32,
+        timestamp: Option<u64>,
+        phash: Option<String>,
+    },
     BadAck {
         key: WaMessageKey,
         error: String,
@@ -970,136 +972,14 @@ impl MessagesRecvSocket {
                 }
             }
             "link_code_companion_reg" => {
-                let _ = self.handle_link_code_companion_reg(node).await;
+                // Handled (and ACKed) asynchronously directly inside WaSocket so pairing works
+                // even before MessagesRecvSocket starts receiving events.
+                return Ok(());
             }
             _ => {}
         }
 
         let _ = self.send_message_ack(node, None).await;
-        Ok(())
-    }
-
-    async fn handle_link_code_companion_reg(
-        &self,
-        node: &BinaryNode,
-    ) -> Result<(), MessagesRecvError> {
-        let reg_node = get_binary_node_child(Some(node), "link_code_companion_reg")
-            .ok_or(MessagesRecvError::InvalidLinkCodeBuffer)?;
-        let ref_bytes = get_binary_node_child_buffer(Some(reg_node), "link_code_pairing_ref")
-            .ok_or(MessagesRecvError::InvalidLinkCodeBuffer)?;
-        let primary_identity_pub =
-            get_binary_node_child_buffer(Some(reg_node), "primary_identity_pub")
-                .ok_or(MessagesRecvError::InvalidLinkCodeBuffer)?;
-        let wrapped_ephemeral = get_binary_node_child_buffer(
-            Some(reg_node),
-            "link_code_pairing_wrapped_primary_ephemeral_pub",
-        )
-        .ok_or(MessagesRecvError::InvalidLinkCodeBuffer)?;
-
-        if wrapped_ephemeral.len() < 80 {
-            return Err(MessagesRecvError::InvalidLinkCodeBuffer);
-        }
-
-        let creds = self.messages.socket.creds().await;
-        let pairing_code = creds
-            .pairing_code
-            .as_deref()
-            .ok_or(MessagesRecvError::InvalidLinkCodeBuffer)?;
-        let me_id = creds
-            .me
-            .as_ref()
-            .map(|m| m.id.clone())
-            .ok_or(MessagesRecvError::NotAuthenticated)?;
-
-        let salt = &wrapped_ephemeral[0..32];
-        let iv = &wrapped_ephemeral[32..48];
-        let payload = &wrapped_ephemeral[48..80];
-        let secret_key = derive_pairing_code_key(pairing_code, salt);
-        let code_pairing_pub = aes_decrypt_ctr(payload, &secret_key, iv)?;
-
-        let companion_shared_key = Curve::shared_key(
-            &creds.pairing_ephemeral_key_pair.private,
-            &code_pairing_pub,
-        )?;
-        let mut random = [0u8; 32];
-        let mut link_code_salt = [0u8; 32];
-        let mut encrypt_iv = [0u8; 12];
-        OsRng.fill_bytes(&mut random);
-        OsRng.fill_bytes(&mut link_code_salt);
-        OsRng.fill_bytes(&mut encrypt_iv);
-
-        let expanded = hkdf(
-            &companion_shared_key,
-            32,
-            Some(&link_code_salt),
-            b"link_code_pairing_key_bundle_encryption_key",
-        )?;
-
-        let mut encrypt_payload = Vec::with_capacity(
-            creds.signed_identity_key.public.len() + primary_identity_pub.len() + random.len(),
-        );
-        encrypt_payload.extend_from_slice(&creds.signed_identity_key.public);
-        encrypt_payload.extend_from_slice(primary_identity_pub);
-        encrypt_payload.extend_from_slice(&random);
-
-        let encrypted = aes_encrypt_gcm(&encrypt_payload, &expanded, &encrypt_iv, &[])?;
-        let mut wrapped_bundle =
-            Vec::with_capacity(link_code_salt.len() + encrypt_iv.len() + encrypted.len());
-        wrapped_bundle.extend_from_slice(&link_code_salt);
-        wrapped_bundle.extend_from_slice(&encrypt_iv);
-        wrapped_bundle.extend_from_slice(&encrypted);
-
-        let identity_shared =
-            Curve::shared_key(&creds.signed_identity_key.private, primary_identity_pub)?;
-        let mut identity_payload = Vec::with_capacity(
-            companion_shared_key.len() + identity_shared.len() + random.len(),
-        );
-        identity_payload.extend_from_slice(&companion_shared_key);
-        identity_payload.extend_from_slice(&identity_shared);
-        identity_payload.extend_from_slice(&random);
-        let adv_secret_b64 = BASE64.encode(hkdf(&identity_payload, 32, None, b"adv_secret")?);
-        self.messages
-            .socket
-            .update_adv_secret_key(adv_secret_b64)
-            .await;
-
-        let iq = BinaryNode {
-            tag: "iq".to_string(),
-            attrs: BinaryNodeAttributes::from([
-                ("to".to_string(), S_WHATSAPP_NET.to_string()),
-                ("type".to_string(), "set".to_string()),
-                ("id".to_string(), self.messages.socket.generate_message_tag()),
-                ("xmlns".to_string(), "md".to_string()),
-            ]),
-            content: Some(BinaryNodeData::List(vec![BinaryNode {
-                tag: "link_code_companion_reg".to_string(),
-                attrs: BinaryNodeAttributes::from([
-                    ("jid".to_string(), me_id),
-                    ("stage".to_string(), "companion_finish".to_string()),
-                ]),
-                content: Some(BinaryNodeData::List(vec![
-                    BinaryNode {
-                        tag: "link_code_pairing_wrapped_key_bundle".to_string(),
-                        attrs: BinaryNodeAttributes::new(),
-                        content: Some(BinaryNodeData::Bytes(wrapped_bundle)),
-                    },
-                    BinaryNode {
-                        tag: "companion_identity_public".to_string(),
-                        attrs: BinaryNodeAttributes::new(),
-                        content: Some(BinaryNodeData::Bytes(
-                            creds.signed_identity_key.public.clone(),
-                        )),
-                    },
-                    BinaryNode {
-                        tag: "link_code_pairing_ref".to_string(),
-                        attrs: BinaryNodeAttributes::new(),
-                        content: Some(BinaryNodeData::Bytes(ref_bytes.to_vec())),
-                    },
-                ])),
-            }])),
-        };
-
-        self.messages.socket.query(iq, None).await?;
         Ok(())
     }
 
@@ -1111,23 +991,46 @@ impl MessagesRecvSocket {
         Ok(())
     }
 
-    pub fn handle_bad_ack(&self, node: &BinaryNode) {
-        if let Some(error) = node.attrs.get("error") {
-            let key = WaMessageKey {
-                remote_jid: node.attrs.get("from").cloned(),
-                from_me: Some(true),
-                id: node.attrs.get("id").cloned(),
-                ..Default::default()
-            };
-            let _ = (
-                error == SERVER_ERROR_MESSAGE_ACCOUNT_RESTRICTION,
-                error == SERVER_ERROR_SMAX_INVALID,
-            );
+    pub fn handle_message_ack(&self, node: &BinaryNode) {
+        let key = WaMessageKey {
+            remote_jid: node.attrs.get("from").cloned(),
+            from_me: Some(true),
+            id: node.attrs.get("id").cloned(),
+            participant: node.attrs.get("participant").cloned(),
+            ..Default::default()
+        };
+
+        if let Some(error) = node
+            .attrs
+            .get("error")
+            .filter(|err| !err.is_empty() && err.as_str() != "0")
+        {
             let _ = self.events_tx.send(RecvEvent::BadAck {
                 key,
                 error: error.clone(),
             });
+            return;
         }
+
+        let status = web_message_info::Status::ServerAck as i32;
+        let timestamp = node.attrs.get("t").and_then(|t| t.parse::<u64>().ok());
+        let phash = node.attrs.get("phash").cloned();
+
+        let _ = self.events_tx.send(RecvEvent::MessageAck {
+            key: key.clone(),
+            status,
+            timestamp,
+            phash,
+        });
+        let _ = self.events_tx.send(RecvEvent::MessageStatusUpdate {
+            key,
+            status,
+            timestamp,
+        });
+    }
+
+    pub fn handle_bad_ack(&self, node: &BinaryNode) {
+        self.handle_message_ack(node);
     }
 
     pub async fn process_node(&self, node: &BinaryNode) -> Result<(), MessagesRecvError> {
@@ -1137,7 +1040,7 @@ impl MessagesRecvSocket {
             "notification" => self.handle_notification(node).await,
             "call" => self.handle_call(node).await,
             "ack" if node.attrs.get("class").map(|s| s.as_str()) == Some("message") => {
-                self.handle_bad_ack(node);
+                self.handle_message_ack(node);
                 Ok(())
             }
             _ => Ok(()),
@@ -1242,5 +1145,100 @@ mod tests {
             leave_msg.message_stub_type,
             Some(web_message_info::StubType::GroupParticipantLeave as i32)
         );
+    }
+
+    #[tokio::test]
+    async fn test_message_ack_success_and_error_events() {
+        use crate::signal::LibSignalRepository;
+        use crate::types::{init_auth_creds, SocketConfig};
+        use crate::utils::use_multi_file_auth_state;
+
+        let dir = std::env::temp_dir().join(format!(
+            "baileys_rs_ack_test_{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let auth = Arc::new(use_multi_file_auth_state(&dir).await.unwrap());
+        let repo = Arc::new(LibSignalRepository::new(Arc::clone(&auth), None));
+        let socket =
+            crate::socket::WaSocket::new(SocketConfig::default(), init_auth_creds().unwrap());
+        let messages = Arc::new(MessagesSocket::new(socket, Arc::clone(&auth), repo));
+        let recv = MessagesRecvSocket::new(messages);
+        let mut rx = recv.subscribe();
+
+        // Successful ACK (no `error` attr)
+        let ok_ack = BinaryNode {
+            tag: "ack".to_string(),
+            attrs: BinaryNodeAttributes::from([
+                ("class".to_string(), "message".to_string()),
+                ("from".to_string(), "573001112233@s.whatsapp.net".to_string()),
+                ("id".to_string(), "MSG-OK-1".to_string()),
+                ("t".to_string(), "1700000123".to_string()),
+                ("phash".to_string(), "2:phashval".to_string()),
+            ]),
+            content: None,
+        };
+        recv.process_node(&ok_ack).await.unwrap();
+
+        match rx.recv().await.unwrap() {
+            RecvEvent::MessageAck {
+                key,
+                status,
+                timestamp,
+                phash,
+            } => {
+                assert_eq!(key.id.as_deref(), Some("MSG-OK-1"));
+                assert_eq!(key.remote_jid.as_deref(), Some("573001112233@s.whatsapp.net"));
+                assert_eq!(key.from_me, Some(true));
+                assert_eq!(status, web_message_info::Status::ServerAck as i32);
+                assert_eq!(timestamp, Some(1_700_000_123));
+                assert_eq!(phash.as_deref(), Some("2:phashval"));
+            }
+            other => panic!("expected RecvEvent::MessageAck, got {other:?}"),
+        }
+
+        match rx.recv().await.unwrap() {
+            RecvEvent::MessageStatusUpdate {
+                key,
+                status,
+                timestamp,
+            } => {
+                assert_eq!(key.id.as_deref(), Some("MSG-OK-1"));
+                assert_eq!(status, web_message_info::Status::ServerAck as i32);
+                assert_eq!(timestamp, Some(1_700_000_123));
+            }
+            other => panic!("expected RecvEvent::MessageStatusUpdate, got {other:?}"),
+        }
+
+        // Error ACK
+        let err_ack = BinaryNode {
+            tag: "ack".to_string(),
+            attrs: BinaryNodeAttributes::from([
+                ("class".to_string(), "message".to_string()),
+                ("from".to_string(), "1203630001@g.us".to_string()),
+                ("participant".to_string(), "573009998877@s.whatsapp.net".to_string()),
+                ("id".to_string(), "MSG-ERR-1".to_string()),
+                ("error".to_string(), "479".to_string()),
+            ]),
+            content: None,
+        };
+        recv.process_node(&err_ack).await.unwrap();
+
+        match rx.recv().await.unwrap() {
+            RecvEvent::BadAck { key, error } => {
+                assert_eq!(key.id.as_deref(), Some("MSG-ERR-1"));
+                assert_eq!(key.remote_jid.as_deref(), Some("1203630001@g.us"));
+                assert_eq!(
+                    key.participant.as_deref(),
+                    Some("573009998877@s.whatsapp.net")
+                );
+                assert_eq!(error, "479");
+            }
+            other => panic!("expected RecvEvent::BadAck, got {other:?}"),
+        }
+
+        let _ = tokio::fs::remove_dir_all(&dir).await;
     }
 }

@@ -364,10 +364,7 @@ mod tests {
                 e.insert("rolled".to_string(), Some(serde_json::json!("nope")));
                 m.insert("session".to_string(), e);
                 tx_ref.set(m).await?;
-                Err(AuthStateError::Io(std::io::Error::new(
-                    std::io::ErrorKind::Other,
-                    "abort",
-                )))
+                Err(AuthStateError::Io(std::io::Error::other("abort")))
             })
             .await;
         assert!(rollback_res.is_err());

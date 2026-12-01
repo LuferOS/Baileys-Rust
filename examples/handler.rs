@@ -66,39 +66,22 @@ pub async fn dispatch(
     let creds = messages.socket.creds().await;
     let me_jid = creds.me.as_ref().map(|m| m.id.clone());
 
-    let handled = if cmd::system::run(messages, ctx, message.clone(), cmd_name, args, me_jid.clone()).await {
-        true
-    } else if cmd::sticker::run(messages, ctx, message.clone(), cmd_name, args, me_jid.clone()).await {
-        true
-    } else if cmd::group::run(messages, message.clone(), cmd_name, args, me_jid.clone()).await {
-        true
-    } else if cmd::download::run(messages, message.clone(), cmd_name, args, me_jid.clone()).await {
-        true
-    } else if cmd::utils::run(messages, message.clone(), cmd_name, args, me_jid.clone()).await {
-        true
-    } else if cmd::ai::run(messages, message.clone(), cmd_name, args, me_jid.clone()).await {
-        true
-    } else if cmd::economy::run(messages, message.clone(), cmd_name, args, me_jid.clone()).await {
-        true
-    } else if cmd::gacha::run(messages, message.clone(), cmd_name, args, me_jid.clone()).await {
-        true
-    } else if cmd::games::run(messages, message.clone(), cmd_name, args, me_jid.clone()).await {
-        true
-    } else if cmd::funy::run(messages, message.clone(), cmd_name, args, me_jid.clone()).await {
-        true
-    } else if cmd::interaccion::run(messages, message.clone(), cmd_name, args, me_jid.clone()).await {
-        true
-    } else if cmd::profile::run(messages, message.clone(), cmd_name, args, me_jid.clone()).await {
-        true
-    } else if cmd::search::run(messages, message.clone(), cmd_name, args, me_jid.clone()).await {
-        true
-    } else if cmd::socket::run(messages, message.clone(), cmd_name, args, me_jid.clone()).await {
-        true
-    } else if cmd::stalk::run(messages, message.clone(), cmd_name, args, me_jid.clone()).await {
-        true
-    } else {
-        cmd::nsfw::run(messages, message, cmd_name, args, me_jid).await
-    };
+    let handled = cmd::system::run(messages, ctx, message.clone(), cmd_name, args, me_jid.clone()).await
+        || cmd::sticker::run(messages, ctx, message.clone(), cmd_name, args, me_jid.clone()).await
+        || cmd::group::run(messages, message.clone(), cmd_name, args, me_jid.clone()).await
+        || cmd::download::run(messages, message.clone(), cmd_name, args, me_jid.clone()).await
+        || cmd::utils::run(messages, message.clone(), cmd_name, args, me_jid.clone()).await
+        || cmd::ai::run(messages, message.clone(), cmd_name, args, me_jid.clone()).await
+        || cmd::economy::run(messages, message.clone(), cmd_name, args, me_jid.clone()).await
+        || cmd::gacha::run(messages, message.clone(), cmd_name, args, me_jid.clone()).await
+        || cmd::games::run(messages, message.clone(), cmd_name, args, me_jid.clone()).await
+        || cmd::funy::run(messages, message.clone(), cmd_name, args, me_jid.clone()).await
+        || cmd::interaccion::run(messages, message.clone(), cmd_name, args, me_jid.clone()).await
+        || cmd::profile::run(messages, message.clone(), cmd_name, args, me_jid.clone()).await
+        || cmd::search::run(messages, message.clone(), cmd_name, args, me_jid.clone()).await
+        || cmd::socket::run(messages, message.clone(), cmd_name, args, me_jid.clone()).await
+        || cmd::stalk::run(messages, message.clone(), cmd_name, args, me_jid.clone()).await
+        || cmd::nsfw::run(messages, message, cmd_name, args, me_jid).await;
 
     if handled {
         ctx.debug.log(

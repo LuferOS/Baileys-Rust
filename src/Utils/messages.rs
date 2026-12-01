@@ -1,9 +1,11 @@
 use crate::defaults::WA_DEFAULT_EPHEMERAL;
 use crate::proto::message::{
-    poll_creation_message, protocol_message, AudioMessage, ContactMessage, ContactsArrayMessage,
-    DocumentMessage, ExtendedTextMessage, FutureProofMessage, GroupInviteMessage, ImageMessage,
-    LocationMessage, PinInChatMessage, PollCreationMessage, ProtocolMessage, ReactionMessage,
-    RequestPhoneNumberMessage, StickerMessage, VideoMessage,
+    chat_theme_setting, poll_creation_message, protocol_message, AudioMessage,
+    ChatAnimatedWallpaper, ChatCustomImageWallpaper, ChatDefaultWallpaper,
+    ChatSolidColorWallpaper, ChatStockImageWallpaper, ChatThemeSetting, ContactMessage,
+    ContactsArrayMessage, DocumentMessage, ExtendedTextMessage, FutureProofMessage,
+    GroupInviteMessage, ImageMessage, LocationMessage, PinInChatMessage, PollCreationMessage,
+    ProtocolMessage, ReactionMessage, RequestPhoneNumberMessage, StickerMessage, VideoMessage,
 };
 use crate::proto::{
     web_message_info, ContextInfo, Message, MessageContextInfo, PollUpdate, Reaction, UserReceipt,
@@ -17,6 +19,7 @@ use crate::wa_binary::{
     is_jid_group, is_jid_newsletter, is_jid_status_broadcast, jid_normalized_user,
 };
 use rand::{rngs::OsRng, RngCore};
+use serde::{Deserialize, Serialize};
 use std::borrow::{Borrow, BorrowMut};
 use std::collections::HashMap;
 use thiserror::Error;
@@ -80,7 +83,207 @@ pub struct PollInput {
     pub message_secret: Option<Vec<u8>>,
 }
 
+pub mod chat_themes {
+    pub const DEFAULT: &str = "theme_default_id";
+    pub const LIGHT_BLUE: &str = "theme_light_blue_id";
+    pub const EMERALD: &str = "theme_emerald_id";
+    pub const MINT: &str = "theme_mint_id";
+    pub const TEAL: &str = "theme_teal_id";
+    pub const PLUM: &str = "theme_plum_id";
+    pub const LAVENDER: &str = "theme_lavender_id";
+    pub const PINK: &str = "theme_pink_id";
+    pub const SALMON: &str = "theme_salmon_id";
+    pub const TERRACOTTA: &str = "theme_terracotta_id";
+    pub const CANARY: &str = "theme_canary_id";
+    pub const OLIVE: &str = "theme_olive_id";
+    pub const OCEAN: &str = "theme_ocean_id";
+    pub const ORANGE: &str = "theme_orange_id";
+    pub const RED: &str = "theme_red_id";
+    pub const DARK_GRAY: &str = "theme_dark_gray_id";
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub enum ChatThemeWallpaperInput {
+    Default {
+        is_doodle_enabled: Option<bool>,
+    },
+    SolidColor {
+        background_light_argb: u32,
+        background_dark_argb: Option<u32>,
+        is_doodle_enabled: Option<bool>,
+        doodle_light_argb: Option<u32>,
+        doodle_dark_argb: Option<u32>,
+    },
+    StockImage {
+        stock_image_id: String,
+        dim_level: Option<f32>,
+    },
+    CustomImage {
+        direct_path: String,
+        media_key: Vec<u8>,
+        file_enc_sha256: Vec<u8>,
+        file_sha256: Vec<u8>,
+        dim_level: Option<f32>,
+    },
+    Animated {
+        animated_wallpaper_id: String,
+        dim_level: Option<f32>,
+    },
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct ChatThemeInput {
+    pub setting_timestamp_ms: Option<i64>,
+    pub clear_theme: bool,
+    pub color_scheme_id: Option<String>,
+    pub wallpaper: Option<ChatThemeWallpaperInput>,
+}
+
+impl ChatThemeInput {
+    pub fn clear() -> Self {
+        Self {
+            clear_theme: true,
+            ..Default::default()
+        }
+    }
+
+    pub fn preset(color_scheme_id: impl Into<String>) -> Self {
+        Self {
+            color_scheme_id: Some(color_scheme_id.into()),
+            ..Default::default()
+        }
+    }
+
+    pub fn default_wallpaper(is_doodle_enabled: bool) -> Self {
+        Self {
+            wallpaper: Some(ChatThemeWallpaperInput::Default {
+                is_doodle_enabled: Some(is_doodle_enabled),
+            }),
+            ..Default::default()
+        }
+    }
+
+    pub fn solid_color(background_light_argb: u32) -> Self {
+        Self {
+            wallpaper: Some(ChatThemeWallpaperInput::SolidColor {
+                background_light_argb,
+                background_dark_argb: None,
+                is_doodle_enabled: None,
+                doodle_light_argb: None,
+                doodle_dark_argb: None,
+            }),
+            ..Default::default()
+        }
+    }
+
+    pub fn stock_image(stock_image_id: impl Into<String>, dim_level: Option<f32>) -> Self {
+        Self {
+            wallpaper: Some(ChatThemeWallpaperInput::StockImage {
+                stock_image_id: stock_image_id.into(),
+                dim_level,
+            }),
+            ..Default::default()
+        }
+    }
+
+    pub fn animated(animated_wallpaper_id: impl Into<String>, dim_level: Option<f32>) -> Self {
+        Self {
+            wallpaper: Some(ChatThemeWallpaperInput::Animated {
+                animated_wallpaper_id: animated_wallpaper_id.into(),
+                dim_level,
+            }),
+            ..Default::default()
+        }
+    }
+
+    pub fn with_color_scheme(mut self, color_scheme_id: impl Into<String>) -> Self {
+        self.color_scheme_id = Some(color_scheme_id.into());
+        self
+    }
+
+    pub fn with_timestamp_ms(mut self, setting_timestamp_ms: i64) -> Self {
+        self.setting_timestamp_ms = Some(setting_timestamp_ms);
+        self
+    }
+}
+
+pub fn build_chat_theme_setting(input: ChatThemeInput) -> ChatThemeSetting {
+    let wallpaper = input.wallpaper.map(|wp| match wp {
+        ChatThemeWallpaperInput::Default { is_doodle_enabled } => {
+            chat_theme_setting::Wallpaper::DefaultWallpaper(ChatDefaultWallpaper {
+                is_doodle_enabled,
+            })
+        }
+        ChatThemeWallpaperInput::SolidColor {
+            background_light_argb,
+            background_dark_argb,
+            is_doodle_enabled,
+            doodle_light_argb,
+            doodle_dark_argb,
+        } => chat_theme_setting::Wallpaper::SolidColor(ChatSolidColorWallpaper {
+            background_light_argb: Some(background_light_argb),
+            background_dark_argb,
+            is_doodle_enabled,
+            doodle_light_argb,
+            doodle_dark_argb,
+        }),
+        ChatThemeWallpaperInput::StockImage {
+            stock_image_id,
+            dim_level,
+        } => chat_theme_setting::Wallpaper::StockImage(ChatStockImageWallpaper {
+            stock_image_id: Some(stock_image_id),
+            dim_level,
+        }),
+        ChatThemeWallpaperInput::CustomImage {
+            direct_path,
+            media_key,
+            file_enc_sha256,
+            file_sha256,
+            dim_level,
+        } => chat_theme_setting::Wallpaper::CustomImage(ChatCustomImageWallpaper {
+            direct_path: Some(direct_path),
+            media_key: Some(media_key),
+            file_enc_sha256: Some(file_enc_sha256),
+            file_sha256: Some(file_sha256),
+            dim_level,
+        }),
+        ChatThemeWallpaperInput::Animated {
+            animated_wallpaper_id,
+            dim_level,
+        } => chat_theme_setting::Wallpaper::AnimatedWallpaper(ChatAnimatedWallpaper {
+            animated_wallpaper_id: Some(animated_wallpaper_id),
+            dim_level,
+        }),
+    });
+
+    ChatThemeSetting {
+        setting_timestamp_ms: Some(
+            input
+                .setting_timestamp_ms
+                .unwrap_or_else(|| now_millis() as i64),
+        ),
+        clear_theme: if input.clear_theme { Some(true) } else { None },
+        color_scheme_id: input.color_scheme_id,
+        wallpaper,
+    }
+}
+
+pub fn build_chat_theme_protocol_message(setting: ChatThemeSetting) -> Message {
+    Message {
+        protocol_message: Some(
+            ProtocolMessage {
+                r#type: Some(protocol_message::Type::ChatThemeSetting as i32),
+                chat_theme_setting: Some(setting),
+                ..Default::default()
+            }
+            .into(),
+        ),
+        ..Default::default()
+    }
+}
+
 #[derive(Debug, Clone)]
+#[allow(clippy::large_enum_variant)]
 pub enum AnyMessageContent {
     Text(String),
     Contacts {
@@ -100,6 +303,8 @@ pub enum AnyMessageContent {
     Poll(PollInput),
     SharePhoneNumber,
     RequestPhoneNumber,
+    ChatTheme(ChatThemeInput),
+    RawChatTheme(ChatThemeSetting),
     Raw(Message),
 }
 
@@ -279,27 +484,27 @@ fn read_forwarding_score(msg: &Message) -> u32 {
     let get_score = |ci: Option<&ContextInfo>| ci.and_then(|c| c.forwarding_score).unwrap_or(0);
     if let Some(ref m) = msg.extended_text_message {
         let inner: &ExtendedTextMessage = Borrow::borrow(m);
-        return get_score(inner.context_info.as_ref().map(|c| Borrow::borrow(c)));
+        return get_score(inner.context_info.as_ref().map(Borrow::borrow));
     }
     if let Some(ref m) = msg.image_message {
         let inner: &ImageMessage = Borrow::borrow(m);
-        return get_score(inner.context_info.as_ref().map(|c| Borrow::borrow(c)));
+        return get_score(inner.context_info.as_ref().map(Borrow::borrow));
     }
     if let Some(ref m) = msg.video_message {
         let inner: &VideoMessage = Borrow::borrow(m);
-        return get_score(inner.context_info.as_ref().map(|c| Borrow::borrow(c)));
+        return get_score(inner.context_info.as_ref().map(Borrow::borrow));
     }
     if let Some(ref m) = msg.audio_message {
         let inner: &AudioMessage = Borrow::borrow(m);
-        return get_score(inner.context_info.as_ref().map(|c| Borrow::borrow(c)));
+        return get_score(inner.context_info.as_ref().map(Borrow::borrow));
     }
     if let Some(ref m) = msg.document_message {
         let inner: &DocumentMessage = Borrow::borrow(m);
-        return get_score(inner.context_info.as_ref().map(|c| Borrow::borrow(c)));
+        return get_score(inner.context_info.as_ref().map(Borrow::borrow));
     }
     if let Some(ref m) = msg.sticker_message {
         let inner: &StickerMessage = Borrow::borrow(m);
-        return get_score(inner.context_info.as_ref().map(|c| Borrow::borrow(c)));
+        return get_score(inner.context_info.as_ref().map(Borrow::borrow));
     }
     0
 }
@@ -415,15 +620,12 @@ pub fn generate_wa_message_content(
             let ts = react
                 .sender_timestamp_ms
                 .unwrap_or_else(|| now_millis() as i64);
-            m.reaction_message = Some(
-                ReactionMessage {
-                    key: Some(react.key.to_proto()),
-                    text: Some(react.text),
-                    sender_timestamp_ms: Some(ts),
-                    ..Default::default()
-                }
-                .into(),
-            );
+            m.reaction_message = Some(ReactionMessage {
+                key: Some(react.key.to_proto()),
+                text: Some(react.text),
+                sender_timestamp_ms: Some(ts),
+                ..Default::default()
+            });
         }
         AnyMessageContent::Delete(key) => {
             m.protocol_message = Some(
@@ -456,26 +658,20 @@ pub fn generate_wa_message_content(
             );
         }
         AnyMessageContent::Pin(pin) => {
-            m.pin_in_chat_message = Some(
-                PinInChatMessage {
-                    key: Some(pin.key.to_proto()),
-                    r#type: Some(pin.pin_type),
-                    sender_timestamp_ms: Some(now_millis() as i64),
-                }
-                .into(),
-            );
+            m.pin_in_chat_message = Some(PinInChatMessage {
+                key: Some(pin.key.to_proto()),
+                r#type: Some(pin.pin_type),
+                sender_timestamp_ms: Some(now_millis() as i64),
+            });
             let duration = if pin.pin_type == 1 {
                 pin.time_secs.unwrap_or(86_400)
             } else {
                 0
             };
-            m.message_context_info = Some(
-                MessageContextInfo {
-                    message_add_on_duration_in_secs: Some(duration),
-                    ..Default::default()
-                }
-                .into(),
-            );
+            m.message_context_info = Some(MessageContextInfo {
+                message_add_on_duration_in_secs: Some(duration),
+                ..Default::default()
+            });
         }
         AnyMessageContent::Poll(poll) => {
             if poll.selectable_count as usize > poll.values.len() {
@@ -488,13 +684,10 @@ pub fn generate_wa_message_content(
                 OsRng.fill_bytes(&mut s);
                 s
             });
-            m.message_context_info = Some(
-                MessageContextInfo {
-                    message_secret: Some(secret),
-                    ..Default::default()
-                }
-                .into(),
-            );
+            m.message_context_info = Some(MessageContextInfo {
+                message_secret: Some(secret),
+                ..Default::default()
+            });
             let poll_msg = PollCreationMessage {
                 name: Some(poll.name),
                 selectable_options_count: Some(poll.selectable_count),
@@ -527,6 +720,15 @@ pub fn generate_wa_message_content(
         }
         AnyMessageContent::RequestPhoneNumber => {
             m.request_phone_number_message = Some(RequestPhoneNumberMessage::default().into());
+        }
+        AnyMessageContent::ChatTheme(input) => {
+            m = build_chat_theme_protocol_message(build_chat_theme_setting(input));
+        }
+        AnyMessageContent::RawChatTheme(mut setting) => {
+            if setting.setting_timestamp_ms.is_none() {
+                setting.setting_timestamp_ms = Some(now_millis() as i64);
+            }
+            m = build_chat_theme_protocol_message(setting);
         }
         AnyMessageContent::Raw(raw) => {
             m = raw;
@@ -797,47 +999,47 @@ fn unwrap_future_proof(content: &Message) -> Option<&Message> {
     let wrapper: Option<&FutureProofMessage> = content
         .ephemeral_message
         .as_ref()
-        .map(|w| Borrow::borrow(w))
-        .or_else(|| content.view_once_message.as_ref().map(|w| Borrow::borrow(w)))
+        .map(Borrow::borrow)
+        .or_else(|| content.view_once_message.as_ref().map(Borrow::borrow))
         .or_else(|| {
             content
                 .document_with_caption_message
                 .as_ref()
-                .map(|w| Borrow::borrow(w))
+                .map(Borrow::borrow)
         })
         .or_else(|| {
             content
                 .view_once_message_v2
                 .as_ref()
-                .map(|w| Borrow::borrow(w))
+                .map(Borrow::borrow)
         })
         .or_else(|| {
             content
                 .view_once_message_v2_extension
                 .as_ref()
-                .map(|w| Borrow::borrow(w))
+                .map(Borrow::borrow)
         })
-        .or_else(|| content.edited_message.as_ref().map(|w| Borrow::borrow(w)))
+        .or_else(|| content.edited_message.as_ref().map(Borrow::borrow))
         .or_else(|| {
             content
                 .associated_child_message
                 .as_ref()
-                .map(|w| Borrow::borrow(w))
+                .map(Borrow::borrow)
         })
         .or_else(|| {
             content
                 .group_status_message
                 .as_ref()
-                .map(|w| Borrow::borrow(w))
+                .map(Borrow::borrow)
         })
         .or_else(|| {
             content
                 .group_status_message_v2
                 .as_ref()
-                .map(|w| Borrow::borrow(w))
+                .map(Borrow::borrow)
         });
 
-    wrapper.and_then(|w| w.message.as_ref().map(|m| Borrow::borrow(m)))
+    wrapper.and_then(|w| w.message.as_ref().map(Borrow::borrow))
 }
 
 pub fn normalize_message_content(content: &Message) -> Message {
@@ -1150,5 +1352,60 @@ mod tests {
         let agg = aggregate_message_keys_not_from_me(&keys);
         assert_eq!(agg.len(), 1);
         assert_eq!(agg[0].message_ids, vec!["M1", "M2"]);
+    }
+
+    #[test]
+    fn test_chat_theme_setting_message_generation() {
+        let preset_msg = generate_wa_message_content(
+            AnyMessageContent::ChatTheme(
+                ChatThemeInput::preset(chat_themes::OCEAN).with_timestamp_ms(1_700_000_000_000),
+            ),
+            &MessageGenerationOptions::default(),
+        )
+        .unwrap();
+        assert_eq!(get_content_type(&preset_msg), Some("protocolMessage"));
+        let proto = preset_msg.protocol_message.as_ref().unwrap();
+        assert_eq!(
+            proto.r#type,
+            Some(protocol_message::Type::ChatThemeSetting as i32)
+        );
+        assert_eq!(proto.r#type, Some(34));
+        let setting = proto.chat_theme_setting.as_ref().unwrap();
+        assert_eq!(setting.color_scheme_id.as_deref(), Some(chat_themes::OCEAN));
+        assert_eq!(setting.setting_timestamp_ms, Some(1_700_000_000_000));
+
+        let color_msg = generate_wa_message_content(
+            AnyMessageContent::ChatTheme(ChatThemeInput::solid_color(0xFF102030)),
+            &MessageGenerationOptions::default(),
+        )
+        .unwrap();
+        let color_setting = color_msg
+            .protocol_message
+            .as_ref()
+            .unwrap()
+            .chat_theme_setting
+            .as_ref()
+            .unwrap();
+        assert!(matches!(
+            color_setting.wallpaper,
+            Some(chat_theme_setting::Wallpaper::SolidColor(_))
+        ));
+
+        let clear_msg = generate_wa_message_content(
+            AnyMessageContent::ChatTheme(ChatThemeInput::clear()),
+            &MessageGenerationOptions::default(),
+        )
+        .unwrap();
+        assert_eq!(
+            clear_msg
+                .protocol_message
+                .as_ref()
+                .unwrap()
+                .chat_theme_setting
+                .as_ref()
+                .unwrap()
+                .clear_theme,
+            Some(true)
+        );
     }
 }

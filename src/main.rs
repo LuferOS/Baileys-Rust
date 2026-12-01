@@ -311,12 +311,14 @@ fn make_reply_options(quoted: WaMessage, user_jid: Option<String>) -> MessageGen
 struct CliArgs {
     auth_dir: PathBuf,
     pair_phone: Option<String>,
+    no_qr: bool,
     self_test: bool,
 }
 
 fn parse_args() -> CliArgs {
     let mut auth_dir = PathBuf::from("auth_info");
     let mut pair_phone: Option<String> = std::env::var("PAIR_NUMBER").ok();
+    let mut no_qr = std::env::var("NO_QR").ok().as_deref() == Some("1");
     let mut self_test = false;
 
     let args: Vec<String> = std::env::args().collect();
@@ -331,6 +333,10 @@ fn parse_args() -> CliArgs {
                 pair_phone = Some(args[i + 1].clone());
                 i += 2;
             }
+            "--no-qr" => {
+                no_qr = true;
+                i += 1;
+            }
             "--self-test" => {
                 self_test = true;
                 i += 1;
@@ -344,6 +350,7 @@ fn parse_args() -> CliArgs {
     CliArgs {
         auth_dir,
         pair_phone: pair_phone.map(|p| p.chars().filter(|c| c.is_ascii_digit()).collect()),
+        no_qr,
         self_test,
     }
 }
@@ -385,18 +392,18 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         let auth = Arc::new(use_multi_file_auth_state(&cli.auth_dir).await?);
         let registered = auth.creds.registered;
 
-        let mut config = SocketConfig::default();
-        config.version = wa_version;
-        config.browser = Browsers::macos("Chrome");
-        config.mark_online_on_connect = true;
+        let pairing_mode = cli.pair_phone.as_ref().is_some_and(|p| !p.is_empty());
+
+        let config = SocketConfig {
+            version: wa_version,
+            browser: Browsers::macos("Chrome"),
+            mark_online_on_connect: true,
+            generate_qr: !cli.no_qr && !pairing_mode,
+            ..Default::default()
+        };
 
         println!("Conectando a WhatsApp Web...");
-        let socket = WaSocket::connect(config, auth.creds.clone()).await?;
-        println!(
-            "[perf] ws+noise listo en {:.0} ms",
-            connect_started.elapsed().as_secs_f64() * 1000.0
-        );
-
+        let socket = WaSocket::new(config, auth.creds.clone());
         let signal_repo = Arc::new(LibSignalRepository::new(Arc::clone(&auth), None));
         let messages = Arc::new(MessagesSocket::new(
             socket,
@@ -405,26 +412,107 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         ));
         let recv = Arc::new(MessagesRecvSocket::new(Arc::clone(&messages)));
 
+        // Suscripcion previa a start() para no perder eventos iniciales
         let mut socket_rx = messages.socket.subscribe();
         let mut recv_rx = recv.subscribe();
         let activated = Arc::new(AtomicBool::new(false));
 
-        if registered {
+        let msg_handler_socket = Arc::clone(&messages);
+        let msg_counter = Arc::clone(&processed_msgs);
+        let handler_task = tokio::spawn(async move {
+            while let Ok(event) = recv_rx.recv().await {
+                match event {
+                    RecvEvent::MessageAck { key, status, phash, .. } => {
+                        println!(
+                            "[ack] id={:?} chat={:?} status={} phash={:?}",
+                            key.id, key.remote_jid, status, phash
+                        );
+                    }
+                    RecvEvent::BadAck { key, error } => {
+                        eprintln!(
+                            "[ack-error] id={:?} chat={:?} error={}",
+                            key.id, key.remote_jid, error
+                        );
+                    }
+                    RecvEvent::MessageUpsert {
+                        message,
+                        is_offline,
+                    } => {
+                        let count = msg_counter.fetch_add(1, Ordering::Relaxed) + 1;
+                        if is_offline {
+                            continue;
+                        }
+                        let Some(ref proto_msg) = message.message else {
+                            continue;
+                        };
+                        let Some(text) = extract_message_text(proto_msg) else {
+                            continue;
+                        };
+                        println!(
+                            "[msg] chat={:?} from_me={:?} text={:?}",
+                            message.key.remote_jid, message.key.from_me, text
+                        );
+                        if text.trim().eq_ignore_ascii_case(".info") {
+                            let Some(remote_jid) = message.key.remote_jid.clone() else {
+                                continue;
+                            };
+                            let cmd_start = Instant::now();
+                            let wa_ping = measure_wa_ping_ms(&msg_handler_socket.socket).await;
+                            let creds_now = msg_handler_socket.socket.creds().await;
+                            let me_jid = creds_now.me.as_ref().map(|m| m.id.clone());
+                            let local_ms = cmd_start.elapsed().as_secs_f64() * 1000.0;
+
+                            let reply = build_info_reply(
+                                started_at,
+                                wa_version,
+                                wa_ping,
+                                local_ms,
+                                count,
+                                me_jid.as_deref(),
+                            );
+
+                            let send_start = Instant::now();
+                            let opts = make_reply_options(message, me_jid);
+                            match msg_handler_socket
+                                .send_message(&remote_jid, AnyMessageContent::Text(reply), opts)
+                                .await
+                            {
+                                Ok(_) => {
+                                    println!(
+                                        "[.info] respondido a {} en {:.2} ms",
+                                        remote_jid,
+                                        send_start.elapsed().as_secs_f64() * 1000.0
+                                    );
+                                }
+                                Err(err) => {
+                                    eprintln!("[.info] error enviando respuesta: {}", err);
+                                }
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        });
+
+        messages.socket.start().await?;
+        println!(
+            "[perf] ws+noise listo en {:.0} ms",
+            connect_started.elapsed().as_secs_f64() * 1000.0
+        );
+
+        if registered && messages.socket.is_open() {
             let msg_ref = Arc::clone(&messages);
             let act_ref = Arc::clone(&activated);
             let dir_ref = cli.auth_dir.clone();
             tokio::spawn(async move {
-                tokio::time::sleep(Duration::from_millis(150)).await;
-                if msg_ref.socket.is_open() {
-                    activate_session(&msg_ref, &act_ref, &dir_ref, connect_started).await;
-                }
+                activate_session(&msg_ref, &act_ref, &dir_ref, connect_started).await;
             });
         } else if let Some(ref phone) = cli.pair_phone {
             if !phone.is_empty() {
                 let msg_ref = Arc::clone(&messages);
                 let phone_clone = phone.clone();
                 tokio::spawn(async move {
-                    tokio::time::sleep(Duration::from_millis(500)).await;
                     match msg_ref.socket.request_pairing_code(&phone_clone, None).await {
                         Ok(code) => {
                             let formatted = if code.len() == 8 {
@@ -442,72 +530,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             }
         }
 
-        let msg_handler_socket = Arc::clone(&messages);
-        let msg_counter = Arc::clone(&processed_msgs);
-        let handler_task = tokio::spawn(async move {
-            while let Ok(event) = recv_rx.recv().await {
-                if let RecvEvent::MessageUpsert {
-                    message,
-                    is_offline,
-                } = event
-                {
-                    let count = msg_counter.fetch_add(1, Ordering::Relaxed) + 1;
-                    if is_offline {
-                        continue;
-                    }
-                    let Some(ref proto_msg) = message.message else {
-                        continue;
-                    };
-                    let Some(text) = extract_message_text(proto_msg) else {
-                        continue;
-                    };
-                    println!(
-                        "[msg] chat={:?} from_me={:?} text={:?}",
-                        message.key.remote_jid, message.key.from_me, text
-                    );
-                    if text.trim().eq_ignore_ascii_case(".info") {
-                        let Some(remote_jid) = message.key.remote_jid.clone() else {
-                            continue;
-                        };
-                        let cmd_start = Instant::now();
-                        let wa_ping = measure_wa_ping_ms(&msg_handler_socket.socket).await;
-                        let creds_now = msg_handler_socket.socket.creds().await;
-                        let me_jid = creds_now.me.as_ref().map(|m| m.id.clone());
-                        let local_ms = cmd_start.elapsed().as_secs_f64() * 1000.0;
-
-                        let reply = build_info_reply(
-                            started_at,
-                            wa_version,
-                            wa_ping,
-                            local_ms,
-                            count,
-                            me_jid.as_deref(),
-                        );
-
-                        let send_start = Instant::now();
-                        let opts = make_reply_options(message, me_jid);
-                        match msg_handler_socket
-                            .send_message(&remote_jid, AnyMessageContent::Text(reply), opts)
-                            .await
-                        {
-                            Ok(_) => {
-                                println!(
-                                    "[.info] respondido a {} en {:.2} ms",
-                                    remote_jid,
-                                    send_start.elapsed().as_secs_f64() * 1000.0
-                                );
-                            }
-                            Err(err) => {
-                                eprintln!("[.info] error enviando respuesta: {}", err);
-                            }
-                        }
-                    }
-                }
-            }
-        });
-
         let mut should_reconnect = false;
-        let pairing_mode = cli.pair_phone.as_ref().is_some_and(|p| !p.is_empty());
 
         while let Ok(ev) = socket_rx.recv().await {
             match ev {

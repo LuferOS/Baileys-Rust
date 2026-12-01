@@ -16,7 +16,8 @@ pub fn encode_binary_node_with_opts(
     node: &BinaryNode,
     opts: &BinaryNodeCodingOptions,
 ) -> Result<Vec<u8>, BinaryNodeError> {
-    let mut buffer = vec![0u8];
+    let mut buffer = Vec::with_capacity(256);
+    buffer.push(0u8);
     encode_binary_node_inner(node, opts, &mut buffer)?;
     Ok(buffer)
 }
@@ -118,7 +119,7 @@ fn write_packed_bytes(
     });
 
     let mut rounded_length = bytes.len().div_ceil(2) as u8;
-    if bytes.len() % 2 != 0 {
+    if !bytes.len().is_multiple_of(2) {
         rounded_length |= 128;
     }
     buffer.push(rounded_length);
@@ -135,7 +136,7 @@ fn write_packed_bytes(
         buffer.push((v1 << 4) | v2);
     }
 
-    if bytes.len() % 2 != 0 {
+    if !bytes.len().is_multiple_of(2) {
         let v1 = pack_fn(bytes[bytes.len() - 1])?;
         let v2 = pack_fn(0)?;
         buffer.push((v1 << 4) | v2);

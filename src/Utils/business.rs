@@ -88,6 +88,7 @@ pub fn parse_order_details_node(node: &BinaryNode) -> OrderDetails {
     OrderDetails { price, products }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn build_product_node(
     product_id: Option<&str>,
     name: &str,

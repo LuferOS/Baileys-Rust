@@ -257,7 +257,7 @@ pub fn get_message_reporting_token(
     message: &Message,
     key: &WaMessageKey,
 ) -> Option<BinaryNode> {
-    let mci: &MessageContextInfo = message.message_context_info.as_ref().map(|c| Borrow::borrow(c))?;
+    let mci: &MessageContextInfo = message.message_context_info.as_ref().map(Borrow::borrow)?;
     let msg_secret = mci.message_secret.as_deref()?;
     let msg_id = key.id.as_deref()?;
     let remote_jid = key.remote_jid.as_deref()?;
@@ -305,13 +305,10 @@ mod tests {
     fn test_reporting_token_generation_and_filtering() {
         let msg = Message {
             conversation: Some("hola reporte".to_string()),
-            message_context_info: Some(
-                MessageContextInfo {
-                    message_secret: Some(vec![7u8; 32]),
-                    ..Default::default()
-                }
-                .into(),
-            ),
+            message_context_info: Some(MessageContextInfo {
+                message_secret: Some(vec![7u8; 32]),
+                ..Default::default()
+            }),
             ..Default::default()
         };
         assert!(should_include_reporting_token(&msg));
@@ -338,7 +335,7 @@ mod tests {
         }
 
         let reaction_msg = Message {
-            reaction_message: Some(ReactionMessage::default().into()),
+            reaction_message: Some(ReactionMessage::default()),
             ..Default::default()
         };
         assert!(!should_include_reporting_token(&reaction_msg));

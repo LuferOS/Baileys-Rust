@@ -24,6 +24,7 @@ pub struct SubBotConfig {
     pub session_id: String,
     pub auth_dir: PathBuf,
     pub pair_phone: Option<String>,
+    pub generate_qr: bool,
     pub wa_version: [u32; 3],
     pub browser: [String; 3],
     pub mark_online: bool,
@@ -42,6 +43,7 @@ impl SubBotConfig {
             session_id: session_id.into(),
             auth_dir: auth_dir.into(),
             pair_phone: None,
+            generate_qr: true,
             wa_version,
             browser: Browsers::macos("Chrome"),
             mark_online: true,
@@ -64,6 +66,7 @@ pub struct SubBotStatus {
 }
 
 #[derive(Debug, Clone)]
+#[allow(clippy::large_enum_variant)]
 pub enum SubBotEvent {
     Qr {
         session_id: String,
@@ -225,41 +228,43 @@ impl SubBotManager {
                 };
 
                 let registered = auth.creds.registered;
-                let mut sock_cfg = SocketConfig::default();
-                sock_cfg.version = cfg.wa_version;
-                sock_cfg.browser = cfg.browser.clone();
-                sock_cfg.mark_online_on_connect = cfg.mark_online;
-                sock_cfg.connect_timeout_ms = cfg.connect_timeout_ms;
-                sock_cfg.default_query_timeout_ms = cfg.default_query_timeout_ms;
-
-                let socket = match WaSocket::connect(sock_cfg, auth.creds.clone()).await {
-                    Ok(s) => s,
-                    Err(_) => {
-                        if !cfg.auto_reconnect {
-                            break;
-                        }
-                        reconn_clone.fetch_add(1, Ordering::Relaxed);
-                        tokio::time::sleep(Duration::from_millis(backoff_ms)).await;
-                        backoff_ms = (backoff_ms * 2).min(5_000);
-                        continue;
-                    }
+                let pairing_mode = cfg.pair_phone.as_ref().is_some_and(|p| !p.is_empty());
+                let sock_cfg = SocketConfig {
+                    version: cfg.wa_version,
+                    browser: cfg.browser.clone(),
+                    mark_online_on_connect: cfg.mark_online,
+                    generate_qr: cfg.generate_qr && !pairing_mode,
+                    connect_timeout_ms: cfg.connect_timeout_ms,
+                    default_query_timeout_ms: cfg.default_query_timeout_ms,
+                    ..Default::default()
                 };
 
-                let peer = socket.peer_addr();
-                *peer_clone.write().await = peer;
-
+                // Create socket and subscribe BEFORE opening the WebSocket so no initial events are missed.
+                let socket = WaSocket::new(sock_cfg, auth.creds.clone());
                 let signal_repo = Arc::new(LibSignalRepository::new(Arc::clone(&auth), None));
                 let messages = Arc::new(MessagesSocket::new(
                     socket,
                     Arc::clone(&auth),
                     Arc::clone(&signal_repo),
                 ));
-                *msg_clone.write().await = Some(Arc::clone(&messages));
-
                 let recv = Arc::new(MessagesRecvSocket::new(Arc::clone(&messages)));
                 let mut socket_rx = messages.socket.subscribe();
                 let mut recv_rx = recv.subscribe();
                 let activated = Arc::new(AtomicBool::new(false));
+
+                if messages.socket.start().await.is_err() {
+                    if !cfg.auto_reconnect {
+                        break;
+                    }
+                    reconn_clone.fetch_add(1, Ordering::Relaxed);
+                    tokio::time::sleep(Duration::from_millis(backoff_ms)).await;
+                    backoff_ms = (backoff_ms * 2).min(5_000);
+                    continue;
+                }
+
+                let peer = messages.socket.peer_addr();
+                *peer_clone.write().await = peer;
+                *msg_clone.write().await = Some(Arc::clone(&messages));
 
                 if !registered {
                     if let Some(ref phone) = cfg.pair_phone {
@@ -269,7 +274,6 @@ impl SubBotManager {
                             let tx_pair = tx.clone();
                             let sid = session_id.clone();
                             tokio::spawn(async move {
-                                tokio::time::sleep(Duration::from_millis(350)).await;
                                 if let Ok(code) =
                                     msg_ref.socket.request_pairing_code(&phone_num, None).await
                                 {

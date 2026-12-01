@@ -190,7 +190,6 @@ pub fn generate_registration_node(creds: &SignalCreds, config: &SocketConfig) ->
             tertiary: Some(7),
             ..Default::default()
         }),
-        ..Default::default()
     };
 
     let companion_proto = companion.encode_to_vec();

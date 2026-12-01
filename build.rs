@@ -67,11 +67,8 @@ fn sanitize_proto3_enums(src: &str) -> String {
 fn parse_enum_value_num(stmt: &str) -> Option<i64> {
     let mut clean = stmt.trim();
     while clean.starts_with("//") {
-        if let Some(nl) = clean.find('\n') {
-            clean = clean[nl + 1..].trim();
-        } else {
-            return None;
-        }
+        let nl = clean.find('\n')?;
+        clean = clean[nl + 1..].trim();
     }
     clean = clean.trim_end_matches(';').trim();
     if clean.is_empty() || clean.starts_with("option ") || clean.starts_with("reserved ") {
@@ -155,6 +152,23 @@ fn detect_rustc_version() -> String {
         .unwrap_or_else(|| "unknown".to_string())
 }
 
+fn has_working_protoc() -> bool {
+    println!("cargo:rerun-if-env-changed=PROTOC");
+    if let Some(protoc) = env::var_os("PROTOC").filter(|v| !v.is_empty()) {
+        return Command::new(&protoc)
+            .arg("--version")
+            .output()
+            .map(|o| o.status.success())
+            .unwrap_or(false);
+    }
+
+    Command::new("protoc")
+        .arg("--version")
+        .output()
+        .map(|o| o.status.success())
+        .unwrap_or(false)
+}
+
 fn main() {
     println!("cargo:rerun-if-changed=WAProto/WAProto.proto");
     println!("cargo:rustc-env=BAILEYS_RUSTC_VERSION={}", detect_rustc_version());
@@ -170,11 +184,22 @@ fn main() {
     let sanitized_path = out_dir.join("WAProto.sanitized.proto");
     fs::write(&sanitized_path, sanitized_proto).unwrap();
 
-    prost_build::Config::new()
+    let mut config = prost_build::Config::new();
+    config
         .out_dir(&proto_out)
-        .default_package_filename("proto")
-        .compile_protos(&[&sanitized_path], &[&out_dir])
-        .expect("Failed to compile WAProto.proto");
+        .default_package_filename("proto");
+
+    if has_working_protoc() {
+        config
+            .compile_protos(&[&sanitized_path], &[&out_dir])
+            .expect("Failed to compile WAProto.proto with protoc");
+    } else {
+        let fds = protox::compile([&sanitized_path], [&out_dir])
+            .expect("Failed to compile WAProto.proto with protox");
+        config
+            .compile_fds(fds)
+            .expect("Failed to generate Rust code from WAProto.proto descriptors");
+    }
 
     let mut generated: Vec<PathBuf> = fs::read_dir(&proto_out)
         .unwrap()

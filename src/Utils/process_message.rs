@@ -119,6 +119,7 @@ pub struct DecryptedEventResponseUpdate {
 }
 
 #[derive(Debug, Clone)]
+#[allow(clippy::large_enum_variant)]
 pub enum ProcessMessageEvent {
     ChatUpdate(ChatUpdateDelta),
     CredsAppStateKeyUpdate(String),
@@ -155,6 +156,13 @@ pub enum ProcessMessageEvent {
         label: String,
         participant: Option<String>,
         participant_alt: Option<String>,
+        message_timestamp: Option<u64>,
+    },
+    ChatThemeUpdate {
+        chat_id: String,
+        setting: crate::proto::message::ChatThemeSetting,
+        sender: Option<String>,
+        sender_alt: Option<String>,
         message_timestamp: Option<u64>,
     },
     GroupParticipantsUpdate {
@@ -513,7 +521,7 @@ pub async fn store_tc_tokens_from_history_sync(
     let mut candidates = Vec::new();
     for chat in chats {
         let conv = &chat.conversation;
-        let ts = conv.tc_token_timestamp.map(|v| v as u64).unwrap_or(0);
+        let ts = conv.tc_token_timestamp.unwrap_or(0);
         if let Some(ref tok) = conv.tc_token {
             if !tok.is_empty() && ts > 0 {
                 let jid = jid_normalized_user(Some(&conv.id));
@@ -523,7 +531,7 @@ pub async fn store_tc_tokens_from_history_sync(
                     storage_jid,
                     token: tok.clone(),
                     ts,
-                    sender_ts: conv.tc_token_sender_timestamp.map(|v| v as u64),
+                    sender_ts: conv.tc_token_sender_timestamp,
                 });
             }
         }
@@ -624,6 +632,7 @@ fn parse_stub_participants(params: &[String]) -> Vec<GroupParticipant> {
         .collect()
 }
 
+#[allow(clippy::too_many_arguments)]
 pub async fn process_message<G, GFut>(
     message: &WaMessage,
     should_process_history_msg: bool,
@@ -867,6 +876,23 @@ where
                             }
                         }
                     }
+                }
+            } else if proto_type == protocol_message::Type::ChatThemeSetting as i32 {
+                if let Some(setting) = protocol_msg.chat_theme_setting.clone() {
+                    let sender = message.key.participant.clone().or_else(|| {
+                        if message.key.from_me == Some(true) {
+                            Some(me_id.to_string())
+                        } else {
+                            message.key.remote_jid.clone()
+                        }
+                    });
+                    events.push(ProcessMessageEvent::ChatThemeUpdate {
+                        chat_id: chat_id.clone(),
+                        setting,
+                        sender,
+                        sender_alt: message.key.participant_alt.clone(),
+                        message_timestamp: message.message_timestamp,
+                    });
                 }
             }
         }
@@ -1113,19 +1139,16 @@ mod tests {
                 ..Default::default()
             },
             message: Some(Message {
-                reaction_message: Some(
-                    ReactionMessage {
-                        key: Some(MessageKey {
-                            remote_jid: Some("573002222222@s.whatsapp.net".to_string()),
-                            from_me: Some(false),
-                            id: Some("TARGET1".to_string()),
-                            participant: None,
-                        }),
-                        text: Some("🔥".to_string()),
-                        ..Default::default()
-                    }
-                    .into(),
-                ),
+                reaction_message: Some(ReactionMessage {
+                    key: Some(MessageKey {
+                        remote_jid: Some("573002222222@s.whatsapp.net".to_string()),
+                        from_me: Some(false),
+                        id: Some("TARGET1".to_string()),
+                        participant: None,
+                    }),
+                    text: Some("🔥".to_string()),
+                    ..Default::default()
+                }),
                 ..Default::default()
             }),
             ..Default::default()
@@ -1281,6 +1304,114 @@ mod tests {
         match &rev_events[0] {
             ProcessMessageEvent::MessageRevoke { key, .. } => {
                 assert_eq!(key.id.as_deref(), Some("ORIG_ID"));
+            }
+            other => panic!("unexpected event: {:?}", other),
+        }
+
+        let theme_msg = WaMessage {
+            key: WaMessageKey {
+                remote_jid: Some("1203630001@g.us".to_string()),
+                participant: Some("573009999999@s.whatsapp.net".to_string()),
+                from_me: Some(false),
+                id: Some("THEME_1".to_string()),
+                ..Default::default()
+            },
+            message_timestamp: Some(1_700_000_500),
+            message: Some(Message {
+                protocol_message: Some(
+                    ProtocolMessage {
+                        r#type: Some(protocol_message::Type::ChatThemeSetting as i32),
+                        chat_theme_setting: Some(crate::proto::message::ChatThemeSetting {
+                            setting_timestamp_ms: Some(1_700_000_500_000),
+                            color_scheme_id: Some("theme_ocean_id".to_string()),
+                            ..Default::default()
+                        }),
+                        ..Default::default()
+                    }
+                    .into(),
+                ),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let theme_events = process_message(
+            &theme_msg,
+            false,
+            None,
+            &creds,
+            &repo,
+            &auth,
+            &MediaDownloadOptions::default(),
+            |_| async { None },
+        )
+        .await
+        .unwrap();
+        assert_eq!(theme_events.len(), 1);
+        match &theme_events[0] {
+            ProcessMessageEvent::ChatThemeUpdate {
+                chat_id,
+                setting,
+                sender,
+                ..
+            } => {
+                assert_eq!(chat_id, "1203630001@g.us");
+                assert_eq!(setting.color_scheme_id.as_deref(), Some("theme_ocean_id"));
+                assert_eq!(sender.as_deref(), Some("573009999999@s.whatsapp.net"));
+            }
+            other => panic!("unexpected event: {:?}", other),
+        }
+        assert!(!is_real_message(&theme_msg));
+
+        // Protobuf wire round-trip for custom image wallpaper inside ChatThemeSetting (type 34)
+        let custom_wire = crate::utils::build_chat_theme_protocol_message(
+            crate::utils::build_chat_theme_setting(crate::utils::ChatThemeInput {
+                setting_timestamp_ms: Some(1_700_000_999_000),
+                clear_theme: false,
+                color_scheme_id: Some(crate::utils::chat_themes::EMERALD.to_string()),
+                wallpaper: Some(crate::utils::ChatThemeWallpaperInput::CustomImage {
+                    direct_path: "/v/t62.7118-24/wallpaper123".to_string(),
+                    media_key: vec![1u8; 32],
+                    file_enc_sha256: vec![2u8; 32],
+                    file_sha256: vec![3u8; 32],
+                    dim_level: Some(0.25),
+                }),
+            }),
+        );
+        let wire_bytes = custom_wire.encode_to_vec();
+        let decoded_wire = Message::decode(wire_bytes.as_slice()).unwrap();
+        let wp_msg = WaMessage {
+            key: WaMessageKey {
+                remote_jid: Some("1203630002@g.us".to_string()),
+                participant: Some("573008887766@s.whatsapp.net".to_string()),
+                from_me: Some(false),
+                id: Some("THEME_WP_1".to_string()),
+                ..Default::default()
+            },
+            message: Some(decoded_wire),
+            ..Default::default()
+        };
+        let wp_events = process_message(
+            &wp_msg,
+            false,
+            None,
+            &creds,
+            &repo,
+            &auth,
+            &MediaDownloadOptions::default(),
+            |_| async { None },
+        )
+        .await
+        .unwrap();
+        assert_eq!(wp_events.len(), 1);
+        match &wp_events[0] {
+            ProcessMessageEvent::ChatThemeUpdate {
+                chat_id, setting, ..
+            } => {
+                assert_eq!(chat_id, "1203630002@g.us");
+                assert!(matches!(
+                    setting.wallpaper,
+                    Some(crate::proto::message::chat_theme_setting::Wallpaper::CustomImage(_))
+                ));
             }
             other => panic!("unexpected event: {:?}", other),
         }

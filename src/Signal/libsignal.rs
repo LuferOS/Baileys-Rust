@@ -165,7 +165,10 @@ impl LibSignalRepository {
 
     async fn load_session(&self, id: &str) -> Option<SessionRecord> {
         let wire_jid = self.resolve_lid_signal_address(id).await;
-        let stored = self.auth.get_keys("session", &[wire_jid.clone()]).await;
+        let stored = self
+            .auth
+            .get_keys("session", std::slice::from_ref(&wire_jid))
+            .await;
         let val = stored.get(&wire_jid)?.as_ref()?;
         serde_json::from_value::<SessionRecord>(val.clone()).ok()
     }
@@ -182,7 +185,10 @@ impl LibSignalRepository {
 
     async fn load_sender_key(&self, sender_name: &SenderKeyName) -> SenderKeyRecord {
         let key_id = sender_name.to_string();
-        let stored = self.auth.get_keys("sender-key", &[key_id.clone()]).await;
+        let stored = self
+            .auth
+            .get_keys("sender-key", std::slice::from_ref(&key_id))
+            .await;
         if let Some(Some(val)) = stored.get(&key_id) {
             if let Ok(record) = serde_json::from_value::<SenderKeyRecord>(val.clone()) {
                 return record;
@@ -209,7 +215,7 @@ impl LibSignalRepository {
         let wire_jid = self.resolve_lid_signal_address(id).await;
         let stored = self
             .auth
-            .get_keys("identity-key", &[wire_jid.clone()])
+            .get_keys("identity-key", std::slice::from_ref(&wire_jid))
             .await;
         let val = stored.get(&wire_jid)?.as_ref()?;
         serde_json::from_value::<Vec<u8>>(val.clone()).ok()
@@ -246,7 +252,10 @@ impl LibSignalRepository {
 
     async fn load_pre_key(&self, id: u32) -> Option<KeyPair> {
         let key_id = id.to_string();
-        let stored = self.auth.get_keys("pre-key", &[key_id.clone()]).await;
+        let stored = self
+            .auth
+            .get_keys("pre-key", std::slice::from_ref(&key_id))
+            .await;
         let val = stored.get(&key_id)?.as_ref()?;
         serde_json::from_value::<KeyPair>(val.clone()).ok()
     }
@@ -451,7 +460,10 @@ impl LibSignalRepository {
 
     pub async fn has_sender_key(&self, group: &str, me_id: &str) -> Result<bool, SignalError> {
         let sender_name = jid_to_signal_sender_key_name(group, me_id)?.to_string();
-        let stored = self.auth.get_keys("sender-key", &[sender_name.clone()]).await;
+        let stored = self
+            .auth
+            .get_keys("sender-key", std::slice::from_ref(&sender_name))
+            .await;
         Ok(stored.get(&sender_name).and_then(|v| v.as_ref()).is_some())
     }
 
@@ -531,7 +543,10 @@ impl LibSignalRepository {
             jid_decode(from_jid).ok_or_else(|| SignalError::InvalidJid(from_jid.to_string()))?;
         let user = from_decoded.user;
 
-        let stored_devices = self.auth.get_keys("device-list", &[user.clone()]).await;
+        let stored_devices = self
+            .auth
+            .get_keys("device-list", std::slice::from_ref(&user))
+            .await;
         let mut user_devices: Vec<String> = match stored_devices.get(&user).and_then(|v| v.as_ref())
         {
             Some(val) => serde_json::from_value(val.clone()).unwrap_or_default(),

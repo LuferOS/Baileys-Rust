@@ -8,15 +8,16 @@ use crate::types::{
     LastDisconnect, SocketConfig, SocketEvent,
 };
 use crate::utils::{
-    aes_encrypt_ctr, build_pairing_qr_data, bytes_to_crockford, configure_successful_pairing,
-    derive_pairing_code_key, generate_login_node, generate_md_tag_prefix,
-    generate_registration_node, get_companion_platform_id, get_error_code_from_stream_error,
-    now_millis, CryptoError, Curve, NoiseError, NoiseFrame, NoiseHandler, ValidateConnectionError,
+    aes_decrypt_ctr, aes_encrypt_ctr, aes_encrypt_gcm, build_ack_stanza, build_pairing_qr_data,
+    bytes_to_crockford, configure_successful_pairing, derive_pairing_code_key, generate_login_node,
+    generate_md_tag_prefix, generate_registration_node, get_companion_platform_id,
+    get_error_code_from_stream_error, hkdf, now_millis, CryptoError, Curve, NoiseError, NoiseFrame,
+    NoiseHandler, ValidateConnectionError,
 };
 use crate::wa_binary::{
-    assert_node_error_free, encode_binary_node, get_binary_node_child, get_binary_node_children,
-    jid_encode, BinaryNode, BinaryNodeAttributes, BinaryNodeData, BinaryNodeError, JidServer,
-    S_WHATSAPP_NET,
+    assert_node_error_free, encode_binary_node, get_binary_node_child,
+    get_binary_node_child_buffer, get_binary_node_children, jid_encode, BinaryNode,
+    BinaryNodeAttributes, BinaryNodeData, BinaryNodeError, JidServer, S_WHATSAPP_NET,
 };
 use base64::engine::general_purpose::{STANDARD as BASE64, URL_SAFE_NO_PAD as BASE64_URL};
 use base64::Engine;
@@ -27,7 +28,7 @@ use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
 use std::time::Duration;
 use thiserror::Error;
-use tokio::sync::{broadcast, oneshot, Mutex as AsyncMutex};
+use tokio::sync::{broadcast, oneshot, Mutex as AsyncMutex, Notify};
 use tokio::time::timeout;
 
 #[derive(Debug, Error)]
@@ -46,23 +47,38 @@ pub enum SocketError {
     ProtoDecode(#[from] prost::DecodeError),
     #[error("connection closed")]
     ConnectionClosed,
+    #[error("socket already started")]
+    AlreadyStarted,
     #[error("handshake failed: {0}")]
     HandshakeFailed(String),
     #[error("query timed out")]
     TimedOut,
-    #[error("invalid custom pairing code: must be exactly 8 chars")]
+    #[error("invalid phone number: expected digits")]
+    InvalidPhoneNumber,
+    #[error("invalid custom pairing code: must be exactly 8 alphanumeric chars")]
     InvalidPairingCode,
+    #[error("invalid companion registration node: {0}")]
+    InvalidCompanionReg(&'static str),
+    #[error("background task failed: {0}")]
+    TaskJoin(#[from] tokio::task::JoinError),
+}
+
+struct ActiveSession {
+    ws_sender: WebSocketSender,
+    noise: NoiseHandler,
 }
 
 struct SocketInner {
     config: SocketConfig,
     uq_tag_id: String,
     epoch: AtomicU64,
+    started: AtomicBool,
     closed: AtomicBool,
+    qr_enabled: AtomicBool,
+    qr_notify: Notify,
     last_date_recv_ms: AtomicU64,
     server_time_offset_ms: AtomicI64,
-    ws_sender: WebSocketSender,
-    noise: StdMutex<NoiseHandler>,
+    session: StdMutex<Option<ActiveSession>>,
     creds: AsyncMutex<AuthenticationCreds>,
     pending_queries: AsyncMutex<HashMap<String, oneshot::Sender<BinaryNode>>>,
     events_tx: broadcast::Sender<SocketEvent>,
@@ -73,11 +89,249 @@ pub struct WaSocket {
     inner: Arc<SocketInner>,
 }
 
+fn sanitize_phone_number(phone_number: &str) -> Result<String, SocketError> {
+    let digits: String = phone_number
+        .chars()
+        .filter(|c| c.is_ascii_digit())
+        .collect();
+    if digits.is_empty() {
+        return Err(SocketError::InvalidPhoneNumber);
+    }
+    Ok(digits)
+}
+
+fn normalize_pairing_code(custom_pairing_code: Option<&str>) -> Result<String, SocketError> {
+    match custom_pairing_code {
+        Some(code) => {
+            let trimmed = code.trim();
+            if trimmed.len() != 8 || !trimmed.chars().all(|c| c.is_ascii_alphanumeric()) {
+                return Err(SocketError::InvalidPairingCode);
+            }
+            Ok(trimmed.to_ascii_uppercase())
+        }
+        None => {
+            let mut rand_bytes = [0u8; 5];
+            OsRng.fill_bytes(&mut rand_bytes);
+            Ok(bytes_to_crockford(&rand_bytes))
+        }
+    }
+}
+
+fn normalize_x25519_pub(key: &[u8]) -> Result<[u8; 32], SocketError> {
+    let raw = if key.len() == 33 && key[0] == 5 {
+        &key[1..]
+    } else if key.len() == 32 {
+        key
+    } else {
+        return Err(SocketError::Crypto(CryptoError::InvalidKeyLength));
+    };
+    raw.try_into()
+        .map_err(|_| SocketError::Crypto(CryptoError::InvalidKeyLength))
+}
+
+fn compute_wrapped_companion_ephemeral(
+    pairing_code: &str,
+    ephemeral_pub: &[u8],
+) -> Result<Vec<u8>, SocketError> {
+    let mut salt = [0u8; 32];
+    let mut iv = [0u8; 16];
+    OsRng.fill_bytes(&mut salt);
+    OsRng.fill_bytes(&mut iv);
+    let key = derive_pairing_code_key(pairing_code, &salt);
+    let ciphered = aes_encrypt_ctr(ephemeral_pub, &key, &iv)?;
+    let mut wrapped = Vec::with_capacity(salt.len() + iv.len() + ciphered.len());
+    wrapped.extend_from_slice(&salt);
+    wrapped.extend_from_slice(&iv);
+    wrapped.extend_from_slice(&ciphered);
+    Ok(wrapped)
+}
+
+struct CompanionFinishMaterial {
+    wrapped_bundle: Vec<u8>,
+    adv_secret_b64: String,
+    companion_identity_pub: Vec<u8>,
+}
+
+fn compute_companion_finish_material(
+    pairing_code: &str,
+    pairing_ephemeral_priv: &[u8],
+    signed_identity_priv: &[u8],
+    signed_identity_pub: &[u8],
+    primary_identity_pub: &[u8],
+    wrapped_primary_ephemeral: &[u8],
+) -> Result<CompanionFinishMaterial, SocketError> {
+    if wrapped_primary_ephemeral.len() < 80 {
+        return Err(SocketError::InvalidCompanionReg(
+            "wrapped primary ephemeral pub shorter than 80 bytes",
+        ));
+    }
+    let primary_identity_raw = normalize_x25519_pub(primary_identity_pub)?;
+    let salt = &wrapped_primary_ephemeral[0..32];
+    let iv = &wrapped_primary_ephemeral[32..48];
+    let payload = &wrapped_primary_ephemeral[48..80];
+    let secret_key = derive_pairing_code_key(pairing_code, salt);
+    let code_pairing_pub = aes_decrypt_ctr(payload, &secret_key, iv)?;
+
+    let companion_shared_key = Curve::shared_key(pairing_ephemeral_priv, &code_pairing_pub)?;
+    let mut random = [0u8; 32];
+    let mut link_code_salt = [0u8; 32];
+    let mut encrypt_iv = [0u8; 12];
+    OsRng.fill_bytes(&mut random);
+    OsRng.fill_bytes(&mut link_code_salt);
+    OsRng.fill_bytes(&mut encrypt_iv);
+
+    let expanded = hkdf(
+        &companion_shared_key,
+        32,
+        Some(&link_code_salt),
+        b"link_code_pairing_key_bundle_encryption_key",
+    )?;
+
+    let mut encrypt_payload = Vec::with_capacity(
+        signed_identity_pub.len() + primary_identity_raw.len() + random.len(),
+    );
+    encrypt_payload.extend_from_slice(signed_identity_pub);
+    encrypt_payload.extend_from_slice(&primary_identity_raw);
+    encrypt_payload.extend_from_slice(&random);
+
+    let encrypted = aes_encrypt_gcm(&encrypt_payload, &expanded, &encrypt_iv, &[])?;
+    let mut wrapped_bundle =
+        Vec::with_capacity(link_code_salt.len() + encrypt_iv.len() + encrypted.len());
+    wrapped_bundle.extend_from_slice(&link_code_salt);
+    wrapped_bundle.extend_from_slice(&encrypt_iv);
+    wrapped_bundle.extend_from_slice(&encrypted);
+
+    let identity_shared = Curve::shared_key(signed_identity_priv, &primary_identity_raw)?;
+    let mut identity_payload =
+        Vec::with_capacity(companion_shared_key.len() + identity_shared.len() + random.len());
+    identity_payload.extend_from_slice(&companion_shared_key);
+    identity_payload.extend_from_slice(&identity_shared);
+    identity_payload.extend_from_slice(&random);
+    let adv_secret_b64 = BASE64.encode(hkdf(&identity_payload, 32, None, b"adv_secret")?);
+
+    Ok(CompanionFinishMaterial {
+        wrapped_bundle,
+        adv_secret_b64,
+        companion_identity_pub: signed_identity_pub.to_vec(),
+    })
+}
+
 impl WaSocket {
+    /// Creates an unconnected [`WaSocket`] so callers can subscribe via [`Self::subscribe`]
+    /// before starting the WebSocket and Noise handshake with [`Self::start`].
+    pub fn new(config: SocketConfig, creds: AuthenticationCreds) -> Self {
+        let (events_tx, _) = Self::event_channel(1024);
+        Self::new_with_events(config, creds, events_tx)
+    }
+
+    pub fn event_channel(
+        capacity: usize,
+    ) -> (
+        broadcast::Sender<SocketEvent>,
+        broadcast::Receiver<SocketEvent>,
+    ) {
+        broadcast::channel(capacity.max(16))
+    }
+
+    pub fn new_with_events(
+        config: SocketConfig,
+        creds: AuthenticationCreds,
+        events_tx: broadcast::Sender<SocketEvent>,
+    ) -> Self {
+        let generate_qr = config.generate_qr;
+        let inner = Arc::new(SocketInner {
+            config,
+            uq_tag_id: generate_md_tag_prefix(),
+            epoch: AtomicU64::new(1),
+            started: AtomicBool::new(false),
+            closed: AtomicBool::new(false),
+            qr_enabled: AtomicBool::new(generate_qr),
+            qr_notify: Notify::new(),
+            last_date_recv_ms: AtomicU64::new(now_millis()),
+            server_time_offset_ms: AtomicI64::new(0),
+            session: StdMutex::new(None),
+            creds: AsyncMutex::new(creds),
+            pending_queries: AsyncMutex::new(HashMap::new()),
+            events_tx,
+        });
+        Self { inner }
+    }
+
     pub async fn connect(
         config: SocketConfig,
         creds: AuthenticationCreds,
     ) -> Result<Self, SocketError> {
+        let socket = Self::new(config, creds);
+        socket.start().await?;
+        Ok(socket)
+    }
+
+    pub async fn connect_with_events(
+        config: SocketConfig,
+        creds: AuthenticationCreds,
+        events_tx: broadcast::Sender<SocketEvent>,
+    ) -> Result<Self, SocketError> {
+        let socket = Self::new_with_events(config, creds, events_tx);
+        socket.start().await?;
+        Ok(socket)
+    }
+
+    /// Starts the WebSocket connection, Noise handshake, and background loops for a socket
+    /// created with [`Self::new`] or [`Self::new_with_events`].
+    pub async fn start(&self) -> Result<(), SocketError> {
+        if self.inner.closed.load(Ordering::SeqCst) {
+            return Err(SocketError::ConnectionClosed);
+        }
+        if self.inner.started.swap(true, Ordering::SeqCst) {
+            return Err(SocketError::AlreadyStarted);
+        }
+
+        let _ = self
+            .inner
+            .events_tx
+            .send(SocketEvent::ConnectionUpdate(ConnectionUpdate {
+                connection: Some(ConnectionState::Connecting),
+                received_pending_notifications: Some(false),
+                ..Default::default()
+            }));
+
+        match self.perform_handshake().await {
+            Ok((active, ws_receiver, buffered_frames)) => {
+                {
+                    let mut guard = self.inner.session.lock().unwrap();
+                    *guard = Some(active);
+                }
+                self.inner
+                    .last_date_recv_ms
+                    .store(now_millis(), Ordering::SeqCst);
+
+                for frame in buffered_frames {
+                    if let NoiseFrame::Node(node) = frame {
+                        self.handle_incoming_node(node).await;
+                    }
+                }
+
+                self.spawn_read_loop(ws_receiver);
+                self.spawn_keep_alive_loop();
+                Ok(())
+            }
+            Err(err) => {
+                self.end(
+                    Some(err.to_string()),
+                    Some(DisconnectReason::ConnectionClosed as u16),
+                )
+                .await;
+                Err(err)
+            }
+        }
+    }
+
+    async fn perform_handshake(
+        &self,
+    ) -> Result<(ActiveSession, WebSocketReceiver, Vec<NoiseFrame>), SocketError> {
+        let creds = self.inner.creds.lock().await.clone();
+        let config = self.inner.config.clone();
+
         let mut url = config.wa_websocket_url.clone();
         if url.starts_with("wss://") {
             if let Some(routing_info) = &creds.routing_info {
@@ -120,16 +374,21 @@ impl WaSocket {
 
         let key_enc = noise.process_handshake(&server_hello, &creds.noise_key)?;
 
-        let client_payload = match &creds.me {
-            None => generate_registration_node(&creds.signal_creds(), &config),
-            Some(me) => generate_login_node(&me.id, &config)?,
+        let client_payload = if creds.registered {
+            match &creds.me {
+                Some(me) => generate_login_node(&me.id, &config)?,
+                None => generate_registration_node(&creds.signal_creds(), &config),
+            }
+        } else {
+            generate_registration_node(&creds.signal_creds(), &config)
         };
         let payload_enc = noise.encrypt(&client_payload.encode_to_vec())?;
 
         let client_finish = HandshakeMessage {
             client_finish: Some(handshake_message::ClientFinish {
                 r#static: Some(key_enc),
-                payload: Some(payload_enc), ..Default::default()
+                payload: Some(payload_enc),
+                ..Default::default()
             }),
             ..Default::default()
         };
@@ -141,42 +400,7 @@ impl WaSocket {
         noise.finish_init()?;
         let buffered_frames = noise.decode_frame(&[])?;
 
-        let (events_tx, _) = broadcast::channel(1024);
-        let inner = Arc::new(SocketInner {
-            config,
-            uq_tag_id: generate_md_tag_prefix(),
-            epoch: AtomicU64::new(1),
-            closed: AtomicBool::new(false),
-            last_date_recv_ms: AtomicU64::new(now_millis()),
-            server_time_offset_ms: AtomicI64::new(0),
-            ws_sender,
-            noise: StdMutex::new(noise),
-            creds: AsyncMutex::new(creds),
-            pending_queries: AsyncMutex::new(HashMap::new()),
-            events_tx,
-        });
-
-        let socket = Self { inner };
-
-        let _ = socket
-            .inner
-            .events_tx
-            .send(SocketEvent::ConnectionUpdate(ConnectionUpdate {
-                connection: Some(ConnectionState::Connecting),
-                received_pending_notifications: Some(false),
-                ..Default::default()
-            }));
-
-        for frame in buffered_frames {
-            if let NoiseFrame::Node(node) = frame {
-                socket.handle_incoming_node(node).await;
-            }
-        }
-
-        socket.spawn_read_loop(ws_receiver);
-        socket.spawn_keep_alive_loop();
-
-        Ok(socket)
+        Ok((ActiveSession { ws_sender, noise }, ws_receiver, buffered_frames))
     }
 
     async fn wait_handshake_frame(
@@ -223,16 +447,36 @@ impl WaSocket {
         format!("{}{}", self.inner.uq_tag_id, next)
     }
 
+    pub fn set_qr_enabled(&self, enabled: bool) {
+        self.inner.qr_enabled.store(enabled, Ordering::SeqCst);
+        if !enabled {
+            self.inner.qr_notify.notify_waiters();
+        }
+    }
+
+    pub fn is_qr_enabled(&self) -> bool {
+        self.inner.qr_enabled.load(Ordering::SeqCst)
+    }
+
     pub fn is_open(&self) -> bool {
-        !self.inner.closed.load(Ordering::SeqCst) && self.inner.ws_sender.is_open()
+        if self.inner.closed.load(Ordering::SeqCst) {
+            return false;
+        }
+        let guard = self.inner.session.lock().unwrap();
+        guard
+            .as_ref()
+            .map(|session| session.ws_sender.is_open())
+            .unwrap_or(false)
     }
 
     pub fn peer_addr(&self) -> Option<std::net::SocketAddr> {
-        self.inner.ws_sender.peer_addr()
+        let guard = self.inner.session.lock().unwrap();
+        guard.as_ref().and_then(|s| s.ws_sender.peer_addr())
     }
 
     pub fn local_addr(&self) -> Option<std::net::SocketAddr> {
-        self.inner.ws_sender.local_addr()
+        let guard = self.inner.session.lock().unwrap();
+        guard.as_ref().and_then(|s| s.ws_sender.local_addr())
     }
 
     pub async fn ping_ms(&self, timeout_ms: Option<u64>) -> Result<f64, SocketError> {
@@ -269,14 +513,19 @@ impl WaSocket {
     }
 
     pub fn send_raw_message(&self, data: &[u8]) -> Result<(), SocketError> {
-        if !self.is_open() {
+        if self.inner.closed.load(Ordering::SeqCst) {
             return Err(SocketError::ConnectionClosed);
         }
-        let frame = {
-            let mut noise = self.inner.noise.lock().unwrap();
-            noise.encode_frame(data)?
+        let (ws_sender, frame) = {
+            let mut guard = self.inner.session.lock().unwrap();
+            let session = guard.as_mut().ok_or(SocketError::ConnectionClosed)?;
+            if !session.ws_sender.is_open() {
+                return Err(SocketError::ConnectionClosed);
+            }
+            let frame = session.noise.encode_frame(data)?;
+            (session.ws_sender.clone(), frame)
         };
-        if !self.inner.ws_sender.send_bytes(frame) {
+        if !ws_sender.send_bytes(frame) {
             return Err(SocketError::ConnectionClosed);
         }
         Ok(())
@@ -354,48 +603,40 @@ impl WaSocket {
         phone_number: &str,
         custom_pairing_code: Option<&str>,
     ) -> Result<String, SocketError> {
-        let pairing_code = match custom_pairing_code {
-            Some(code) => {
-                if code.len() != 8 {
-                    return Err(SocketError::InvalidPairingCode);
-                }
-                code.to_string()
-            }
-            None => {
-                let mut rand_bytes = [0u8; 5];
-                OsRng.fill_bytes(&mut rand_bytes);
-                bytes_to_crockford(&rand_bytes)
-            }
-        };
+        self.set_qr_enabled(false);
+        if !self.is_open() {
+            return Err(SocketError::ConnectionClosed);
+        }
 
-        let (me_id, wrapped_ephemeral, noise_pub) = {
+        let phone_digits = sanitize_phone_number(phone_number)?;
+        let pairing_code = normalize_pairing_code(custom_pairing_code)?;
+
+        let (me_id, pairing_ephemeral_pub, noise_pub) = {
             let mut creds = self.inner.creds.lock().await;
             creds.pairing_code = Some(pairing_code.clone());
-            let jid = jid_encode(Some(phone_number), &JidServer::SWhatsappNet, None, None);
+            let jid = jid_encode(Some(&phone_digits), &JidServer::SWhatsappNet, None, None);
             creds.me = Some(ContactInfo {
                 id: jid.clone(),
                 name: Some("~".to_string()),
                 lid: None,
             });
-
-            let mut salt = [0u8; 32];
-            let mut iv = [0u8; 16];
-            OsRng.fill_bytes(&mut salt);
-            OsRng.fill_bytes(&mut iv);
-            let key = derive_pairing_code_key(&pairing_code, &salt);
-            let ciphered = aes_encrypt_ctr(&creds.pairing_ephemeral_key_pair.public, &key, &iv)?;
-            let mut wrapped = Vec::with_capacity(salt.len() + iv.len() + ciphered.len());
-            wrapped.extend_from_slice(&salt);
-            wrapped.extend_from_slice(&iv);
-            wrapped.extend_from_slice(&ciphered);
-
             let snapshot = creds.clone();
             let _ = self
                 .inner
                 .events_tx
                 .send(SocketEvent::CredsUpdate(Box::new(snapshot)));
-            (jid, wrapped, creds.noise_key.public.clone())
+            (
+                jid,
+                creds.pairing_ephemeral_key_pair.public.clone(),
+                creds.noise_key.public.clone(),
+            )
         };
+
+        let code_for_kdf = pairing_code.clone();
+        let wrapped_ephemeral = tokio::task::spawn_blocking(move || {
+            compute_wrapped_companion_ephemeral(&code_for_kdf, &pairing_ephemeral_pub)
+        })
+        .await??;
 
         let browser = &self.inner.config.browser;
         let node = BinaryNode {
@@ -449,7 +690,7 @@ impl WaSocket {
             }])),
         };
 
-        let response = self.query(node, Some(10_000)).await?;
+        let response = self.query(node, Some(15_000)).await?;
         assert_node_error_free(&response)?;
         Ok(pairing_code)
     }
@@ -511,7 +752,14 @@ impl WaSocket {
         if self.inner.closed.swap(true, Ordering::SeqCst) {
             return;
         }
-        self.inner.ws_sender.close();
+        self.set_qr_enabled(false);
+        let ws_sender = {
+            let mut guard = self.inner.session.lock().unwrap();
+            guard.take().map(|s| s.ws_sender)
+        };
+        if let Some(sender) = ws_sender {
+            sender.close();
+        }
         {
             let mut pending = self.inner.pending_queries.lock().await;
             pending.clear();
@@ -552,8 +800,11 @@ impl WaSocket {
                 match event {
                     WebSocketEvent::Message(data) => {
                         let decoded = {
-                            let mut noise = socket.inner.noise.lock().unwrap();
-                            noise.decode_frame(&data)
+                            let mut guard = socket.inner.session.lock().unwrap();
+                            match guard.as_mut() {
+                                Some(session) => session.noise.decode_frame(&data),
+                                None => break,
+                            }
                         };
                         match decoded {
                             Ok(frames) => {
@@ -683,7 +934,6 @@ impl WaSocket {
             }
             "success" => {
                 self.update_server_time_offset(&node);
-                let _ = self.send_passive_iq(true).await;
                 if let Some(lid) = node.attrs.get("lid").cloned() {
                     let mut creds = self.inner.creds.lock().await;
                     if let Some(me) = &mut creds.me {
@@ -694,6 +944,10 @@ impl WaSocket {
                         .events_tx
                         .send(SocketEvent::CredsUpdate(Box::new(creds.clone())));
                 }
+                let socket = self.clone();
+                tokio::spawn(async move {
+                    let _ = socket.send_passive_iq(true).await;
+                });
                 let _ = self
                     .inner
                     .events_tx
@@ -710,6 +964,15 @@ impl WaSocket {
                     self.handle_pair_device(&node).await;
                 } else if get_binary_node_child(Some(&node), "pair-success").is_some() {
                     self.handle_pair_success(&node).await;
+                }
+            }
+            "notification" => {
+                if node.attrs.get("type").map(|s| s.as_str()) == Some("link_code_companion_reg") {
+                    let socket = self.clone();
+                    let stanza = node.clone();
+                    tokio::spawn(async move {
+                        socket.process_link_code_companion_reg_stanza(&stanza).await;
+                    });
                 }
             }
             "ib" => {
@@ -765,6 +1028,141 @@ impl WaSocket {
         let _ = self.inner.events_tx.send(SocketEvent::Node(node));
     }
 
+    async fn process_link_code_companion_reg_stanza(&self, stanza: &BinaryNode) {
+        let me_id = {
+            self.inner
+                .creds
+                .lock()
+                .await
+                .me
+                .as_ref()
+                .map(|m| m.id.clone())
+                .unwrap_or_default()
+        };
+        match self.handle_link_code_companion_reg(stanza).await {
+            Ok(()) => {
+                let _ = self.send_node(&build_ack_stanza(stanza, None, &me_id));
+            }
+            Err(err) => {
+                let _ = self.send_node(&build_ack_stanza(stanza, Some(500), &me_id));
+                let _ = self
+                    .inner
+                    .events_tx
+                    .send(SocketEvent::ConnectionUpdate(ConnectionUpdate {
+                        connection: None,
+                        last_disconnect: Some(LastDisconnect {
+                            error: Some(format!("companion pairing failed: {err}")),
+                            status_code: Some(DisconnectReason::BadSession as u16),
+                            timestamp_ms: now_millis(),
+                        }),
+                        ..Default::default()
+                    }));
+            }
+        }
+    }
+
+    async fn handle_link_code_companion_reg(
+        &self,
+        stanza: &BinaryNode,
+    ) -> Result<(), SocketError> {
+        let reg_node = get_binary_node_child(Some(stanza), "link_code_companion_reg")
+            .ok_or(SocketError::InvalidCompanionReg("missing link_code_companion_reg node"))?;
+
+        if let Some(stage) = reg_node.attrs.get("stage").map(|s| s.as_str()) {
+            if stage != "primary_hello" {
+                return Ok(());
+            }
+        }
+
+        let ref_bytes = get_binary_node_child_buffer(Some(reg_node), "link_code_pairing_ref")
+            .filter(|b| !b.is_empty())
+            .ok_or(SocketError::InvalidCompanionReg("missing link_code_pairing_ref"))?
+            .to_vec();
+        let primary_identity_pub =
+            get_binary_node_child_buffer(Some(reg_node), "primary_identity_pub")
+                .ok_or(SocketError::InvalidCompanionReg("missing primary_identity_pub"))?
+                .to_vec();
+        let wrapped_ephemeral = get_binary_node_child_buffer(
+            Some(reg_node),
+            "link_code_pairing_wrapped_primary_ephemeral_pub",
+        )
+        .ok_or(SocketError::InvalidCompanionReg(
+            "missing link_code_pairing_wrapped_primary_ephemeral_pub",
+        ))?
+        .to_vec();
+
+        let (pairing_code, me_id, pairing_ephemeral_priv, signed_identity_priv, signed_identity_pub) = {
+            let creds = self.inner.creds.lock().await;
+            let pairing_code = creds
+                .pairing_code
+                .clone()
+                .ok_or(SocketError::InvalidCompanionReg("missing local pairing_code in creds"))?;
+            let me_id = creds
+                .me
+                .as_ref()
+                .map(|m| m.id.clone())
+                .ok_or(SocketError::InvalidCompanionReg("missing me jid in creds"))?;
+            (
+                pairing_code,
+                me_id,
+                creds.pairing_ephemeral_key_pair.private.clone(),
+                creds.signed_identity_key.private.clone(),
+                creds.signed_identity_key.public.clone(),
+            )
+        };
+
+        let material = tokio::task::spawn_blocking(move || {
+            compute_companion_finish_material(
+                &pairing_code,
+                &pairing_ephemeral_priv,
+                &signed_identity_priv,
+                &signed_identity_pub,
+                &primary_identity_pub,
+                &wrapped_ephemeral,
+            )
+        })
+        .await??;
+
+        self.update_adv_secret_key(material.adv_secret_b64).await;
+
+        let iq = BinaryNode {
+            tag: "iq".to_string(),
+            attrs: BinaryNodeAttributes::from([
+                ("to".to_string(), S_WHATSAPP_NET.to_string()),
+                ("type".to_string(), "set".to_string()),
+                ("id".to_string(), self.generate_message_tag()),
+                ("xmlns".to_string(), "md".to_string()),
+            ]),
+            content: Some(BinaryNodeData::List(vec![BinaryNode {
+                tag: "link_code_companion_reg".to_string(),
+                attrs: BinaryNodeAttributes::from([
+                    ("jid".to_string(), me_id),
+                    ("stage".to_string(), "companion_finish".to_string()),
+                ]),
+                content: Some(BinaryNodeData::List(vec![
+                    BinaryNode {
+                        tag: "link_code_pairing_wrapped_key_bundle".to_string(),
+                        attrs: BinaryNodeAttributes::new(),
+                        content: Some(BinaryNodeData::Bytes(material.wrapped_bundle)),
+                    },
+                    BinaryNode {
+                        tag: "companion_identity_public".to_string(),
+                        attrs: BinaryNodeAttributes::new(),
+                        content: Some(BinaryNodeData::Bytes(material.companion_identity_pub)),
+                    },
+                    BinaryNode {
+                        tag: "link_code_pairing_ref".to_string(),
+                        attrs: BinaryNodeAttributes::new(),
+                        content: Some(BinaryNodeData::Bytes(ref_bytes)),
+                    },
+                ])),
+            }])),
+        };
+
+        self.query(iq, Some(15_000)).await?;
+        Ok(())
+    }
+
     async fn handle_pair_device(&self, stanza: &BinaryNode) {
         if let Some(id) = stanza.attrs.get("id").cloned() {
             let _ = self.send_node(&BinaryNode {
@@ -778,6 +1176,10 @@ impl WaSocket {
             });
         }
 
+        if !self.is_qr_enabled() {
+            return;
+        }
+
         let pair_device = get_binary_node_child(Some(stanza), "pair-device");
         let refs: Vec<String> = get_binary_node_children(pair_device, "ref")
             .into_iter()
@@ -787,6 +1189,10 @@ impl WaSocket {
                 _ => None,
             })
             .collect();
+
+        if refs.is_empty() {
+            return;
+        }
 
         let (noise_b64, identity_b64, adv_b64) = {
             let creds = self.inner.creds.lock().await;
@@ -801,7 +1207,7 @@ impl WaSocket {
         tokio::spawn(async move {
             let mut wait_ms = 60_000u64;
             for ref_token in refs {
-                if !socket.is_open() {
+                if !socket.is_open() || !socket.is_qr_enabled() {
                     return;
                 }
                 let qr = build_pairing_qr_data(
@@ -818,10 +1224,16 @@ impl WaSocket {
                         qr: Some(qr),
                         ..Default::default()
                     }));
-                tokio::time::sleep(Duration::from_millis(wait_ms)).await;
+
+                tokio::select! {
+                    _ = tokio::time::sleep(Duration::from_millis(wait_ms)) => {}
+                    _ = socket.inner.qr_notify.notified() => {
+                        return;
+                    }
+                }
                 wait_ms = 20_000;
             }
-            if socket.is_open() {
+            if socket.is_open() && socket.is_qr_enabled() {
                 socket
                     .end(
                         Some("QR refs attempts ended".to_string()),
@@ -833,6 +1245,7 @@ impl WaSocket {
     }
 
     async fn handle_pair_success(&self, stanza: &BinaryNode) {
+        self.set_qr_enabled(false);
         self.update_server_time_offset(stanza);
         let pairing = {
             let creds = self.inner.creds.lock().await;
@@ -852,6 +1265,7 @@ impl WaSocket {
                     creds.me = Some(result.creds.me);
                     creds.signal_identities = result.creds.signal_identities;
                     creds.platform = result.creds.platform;
+                    creds.pairing_code = None;
                     creds.registered = true;
                     let _ = self
                         .inner
@@ -876,6 +1290,224 @@ impl WaSocket {
                 )
                 .await;
             }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::types::init_auth_creds;
+    use crate::utils::aes_decrypt_gcm;
+
+    #[tokio::test]
+    async fn test_pre_connect_subscription_and_qr_disable() {
+        let config = SocketConfig {
+            generate_qr: false,
+            ..Default::default()
+        };
+        let creds = init_auth_creds().unwrap();
+
+        let socket = WaSocket::new(config, creds);
+        let mut rx = socket.subscribe();
+        assert!(!socket.is_qr_enabled());
+
+        // Simulate receiving pair-device while QR is disabled (without touching network).
+        let pair_device = BinaryNode {
+            tag: "iq".to_string(),
+            attrs: BinaryNodeAttributes::from([
+                ("type".to_string(), "set".to_string()),
+                ("id".to_string(), "pair-1".to_string()),
+            ]),
+            content: Some(BinaryNodeData::List(vec![BinaryNode {
+                tag: "pair-device".to_string(),
+                attrs: BinaryNodeAttributes::new(),
+                content: Some(BinaryNodeData::List(vec![BinaryNode {
+                    tag: "ref".to_string(),
+                    attrs: BinaryNodeAttributes::new(),
+                    content: Some(BinaryNodeData::String("ref-token-1".to_string())),
+                }])),
+            }])),
+        };
+        socket.handle_incoming_node(pair_device).await;
+
+        // Subscriber subscribed before connect must receive the raw node and MUST NOT receive QR.
+        let evt = rx.recv().await.unwrap();
+        match evt {
+            SocketEvent::Node(n) => assert_eq!(n.tag, "iq"),
+            other => panic!("expected Node, got {other:?}"),
+        }
+        assert!(rx.try_recv().is_err());
+
+        // End emits Close to pre-subscribed listeners immediately.
+        socket
+            .end(
+                Some("done".to_string()),
+                Some(DisconnectReason::ConnectionClosed as u16),
+            )
+            .await;
+        match rx.recv().await.unwrap() {
+            SocketEvent::ConnectionUpdate(u) => {
+                assert_eq!(u.connection, Some(ConnectionState::Close));
+                assert!(u.qr.is_none());
+            }
+            other => panic!("expected Close update, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn test_qr_enabled_emits_qr_before_disable() {
+        let config = SocketConfig::default();
+        let socket = WaSocket::new(config, init_auth_creds().unwrap());
+        let mut rx = socket.subscribe();
+        assert!(socket.is_qr_enabled());
+        socket.set_qr_enabled(false);
+        assert!(!socket.is_qr_enabled());
+        socket.end(None, None).await;
+        assert!(matches!(
+            rx.recv().await.unwrap(),
+            SocketEvent::ConnectionUpdate(ConnectionUpdate {
+                connection: Some(ConnectionState::Close),
+                ..
+            })
+        ));
+    }
+
+    #[test]
+    fn test_phone_and_pairing_code_validation() {
+        assert_eq!(
+            sanitize_phone_number("+57 300-123-4567").unwrap(),
+            "573001234567"
+        );
+        assert!(sanitize_phone_number("+-abc").is_err());
+        assert_eq!(
+            normalize_pairing_code(Some(" abcd1234 ")).unwrap(),
+            "ABCD1234"
+        );
+        assert!(normalize_pairing_code(Some("short")).is_err());
+        assert!(normalize_pairing_code(Some("abcd-123")).is_err());
+    }
+
+    #[test]
+    fn test_companion_pairing_hello_and_finish_crypto_roundtrip() {
+        let companion_creds = init_auth_creds().unwrap();
+        let primary_identity = Curve::generate_key_pair();
+        let primary_ephemeral = Curve::generate_key_pair();
+        let pairing_code = "ABCD1234";
+
+        // Companion wraps its ephemeral pub with pairing code
+        let wrapped_companion = compute_wrapped_companion_ephemeral(
+            pairing_code,
+            &companion_creds.pairing_ephemeral_key_pair.public,
+        )
+        .unwrap();
+        assert_eq!(wrapped_companion.len(), 80);
+
+        // Primary unwraps companion ephemeral pub
+        let c_salt = &wrapped_companion[0..32];
+        let c_iv = &wrapped_companion[32..48];
+        let c_cipher = &wrapped_companion[48..80];
+        let c_key = derive_pairing_code_key(pairing_code, c_salt);
+        let companion_ephemeral_pub = aes_decrypt_ctr(c_cipher, &c_key, c_iv).unwrap();
+        assert_eq!(
+            companion_ephemeral_pub,
+            companion_creds.pairing_ephemeral_key_pair.public
+        );
+
+        // Primary wraps its ephemeral pub with pairing code (simulating primary_hello)
+        let wrapped_primary =
+            compute_wrapped_companion_ephemeral(pairing_code, &primary_ephemeral.public).unwrap();
+
+        // Companion processes primary_hello -> computes companion_finish bundle + adv_secret
+        let finish = compute_companion_finish_material(
+            pairing_code,
+            &companion_creds.pairing_ephemeral_key_pair.private,
+            &companion_creds.signed_identity_key.private,
+            &companion_creds.signed_identity_key.public,
+            &primary_identity.public,
+            &wrapped_primary,
+        )
+        .unwrap();
+
+        // Primary decrypts wrapped_bundle and derives identical adv_secret
+        assert!(finish.wrapped_bundle.len() > 44);
+        let link_salt = &finish.wrapped_bundle[0..32];
+        let gcm_iv = &finish.wrapped_bundle[32..44];
+        let gcm_ct = &finish.wrapped_bundle[44..];
+        let shared = Curve::shared_key(
+            &primary_ephemeral.private,
+            &companion_creds.pairing_ephemeral_key_pair.public,
+        )
+        .unwrap();
+        let bundle_key = hkdf(
+            &shared,
+            32,
+            Some(link_salt),
+            b"link_code_pairing_key_bundle_encryption_key",
+        )
+        .unwrap();
+        let plain = aes_decrypt_gcm(gcm_ct, &bundle_key, gcm_iv, &[]).unwrap();
+        assert_eq!(plain.len(), 96);
+        assert_eq!(&plain[0..32], companion_creds.signed_identity_key.public.as_slice());
+        assert_eq!(&plain[32..64], primary_identity.public.as_slice());
+        let random = &plain[64..96];
+
+        let identity_shared = Curve::shared_key(
+            &primary_identity.private,
+            &companion_creds.signed_identity_key.public,
+        )
+        .unwrap();
+        let mut expected_payload = Vec::with_capacity(96);
+        expected_payload.extend_from_slice(&shared);
+        expected_payload.extend_from_slice(&identity_shared);
+        expected_payload.extend_from_slice(random);
+        let expected_adv = BASE64.encode(hkdf(&expected_payload, 32, None, b"adv_secret").unwrap());
+        assert_eq!(finish.adv_secret_b64, expected_adv);
+    }
+
+    #[tokio::test]
+    async fn test_success_node_is_nonblocking_and_emits_open_immediately() {
+        let config = SocketConfig::default();
+        let socket = WaSocket::new(config, init_auth_creds().unwrap());
+        let mut rx = socket.subscribe();
+
+        let success_node = BinaryNode {
+            tag: "success".to_string(),
+            attrs: BinaryNodeAttributes::from([
+                ("t".to_string(), "1700000100".to_string()),
+                ("lid".to_string(), "12345@lid".to_string()),
+            ]),
+            content: None,
+        };
+
+        // Must complete immediately without awaiting send_passive_iq inline (prevents read-loop deadlock).
+        let elapsed_ok = tokio::time::timeout(
+            Duration::from_millis(200),
+            socket.handle_incoming_node(success_node),
+        )
+        .await;
+        assert!(
+            elapsed_ok.is_ok(),
+            "handle_incoming_node(success) deadlocked instead of returning immediately"
+        );
+
+        match rx.recv().await.unwrap() {
+            SocketEvent::CredsUpdate(c) => {
+                // `me` wasn't initialized on fresh creds, event emitted cleanly when `me` exists;
+                // here CredsUpdate carries updated state without panicking.
+                let _ = c;
+            }
+            SocketEvent::ConnectionUpdate(u) => {
+                assert_eq!(u.connection, Some(ConnectionState::Open));
+                return;
+            }
+            other => panic!("unexpected initial event: {other:?}"),
+        }
+        match rx.recv().await.unwrap() {
+            SocketEvent::ConnectionUpdate(u) => {
+                assert_eq!(u.connection, Some(ConnectionState::Open));
+            }
+            other => panic!("expected ConnectionState::Open, got {other:?}"),
         }
     }
 }

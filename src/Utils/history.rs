@@ -148,10 +148,10 @@ pub fn process_history_message(item: &HistorySync) -> ProcessedHistory {
             let is_pn = is_pn_user(Some(&chat_id)) || is_hosted_pn_user(Some(&chat_id));
 
             if is_lid {
-                if let Some(ref pn) = chat.pn_jid.as_ref().filter(|s| !s.is_empty()) {
+                if let Some(pn) = chat.pn_jid.as_deref().filter(|s| !s.is_empty()) {
                     lid_pn_mappings.push(LidMapping {
                         lid: chat_id.clone(),
-                        pn: (*pn).clone(),
+                        pn: pn.to_string(),
                     });
                 } else if let Some(pn_from_receipt) = extract_pn_from_messages(&chat.messages) {
                     lid_pn_mappings.push(LidMapping {
@@ -160,9 +160,9 @@ pub fn process_history_message(item: &HistorySync) -> ProcessedHistory {
                     });
                 }
             } else if is_pn {
-                if let Some(ref lid_jid) = chat.lid_jid.as_ref().filter(|s| !s.is_empty()) {
+                if let Some(lid_jid) = chat.lid_jid.as_deref().filter(|s| !s.is_empty()) {
                     lid_pn_mappings.push(LidMapping {
-                        lid: (*lid_jid).clone(),
+                        lid: lid_jid.to_string(),
                         pn: chat_id.clone(),
                     });
                 }
@@ -262,7 +262,7 @@ pub fn get_history_msg(message: &Message) -> Option<HistorySyncNotification> {
     let proto_msg: &ProtocolMessage = normalized
         .protocol_message
         .as_ref()
-        .map(|p| Borrow::borrow(p))?;
+        .map(Borrow::borrow)?;
     proto_msg.history_sync_notification.as_ref().map(|h| {
         let inner: &HistorySyncNotification = Borrow::borrow(h);
         inner.clone()
@@ -379,13 +379,10 @@ mod tests {
                         Message {
                             protocol_message: Some(
                                 ProtocolMessage {
-                                    history_sync_notification: Some(
-                                        HistorySyncNotification {
-                                            progress: Some(50),
-                                            ..Default::default()
-                                        }
-                                        .into(),
-                                    ),
+                                    history_sync_notification: Some(HistorySyncNotification {
+                                        progress: Some(50),
+                                        ..Default::default()
+                                    }),
                                     ..Default::default()
                                 }
                                 .into(),
