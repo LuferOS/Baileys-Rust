@@ -8,7 +8,7 @@ use baileys_rs::types::{
 };
 use baileys_rs::utils::{
     fetch_latest_wa_web_version, normalize_message_content, use_multi_file_auth_state,
-    AnyMessageContent, Browsers, MessageGenerationOptions,
+    AiRichBuilder, AnyMessageContent, Browsers, MessageGenerationOptions,
 };
 use baileys_rs::wa_binary::{
     BinaryNode, BinaryNodeAttributes, BinaryNodeData, S_WHATSAPP_NET,
@@ -180,63 +180,110 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
         let mut socket_rx = messages.socket.subscribe();
         let mut recv_rx = recv.subscribe();
-        messages.socket.start().await?;
 
         let msg_sock = Arc::clone(&messages);
         let counter = Arc::clone(&msg_counter);
         let version = wa_ver.version;
         let recv_task = tokio::spawn(async move {
             while let Ok(event) = recv_rx.recv().await {
-                if let RecvEvent::MessageUpsert {
-                    message,
-                    is_offline,
-                } = event
-                {
-                    let total = counter.fetch_add(1, Ordering::Relaxed) + 1;
-                    if is_offline {
-                        continue;
+                match event {
+                    RecvEvent::MessageAck { key, status, phash, .. } => {
+                        println!(
+                            "[ack] confirmado id={:?} chat={:?} status={} phash={:?}",
+                            key.id, key.remote_jid, status, phash
+                        );
                     }
-                    let Some(ref proto_msg) = message.message else {
-                        continue;
-                    };
-                    let Some(text) = extract_text(proto_msg) else {
-                        continue;
-                    };
-                    if text.trim().eq_ignore_ascii_case(".info") {
-                        let Some(jid) = message.key.remote_jid.clone() else {
+                    RecvEvent::BadAck { key, error } => {
+                        eprintln!(
+                            "[ack-error] id={:?} chat={:?} error={}",
+                            key.id, key.remote_jid, error
+                        );
+                    }
+                    RecvEvent::MessageUpsert {
+                        message,
+                        is_offline,
+                    } => {
+                        let total = counter.fetch_add(1, Ordering::Relaxed) + 1;
+                        if is_offline {
+                            continue;
+                        }
+                        let Some(ref proto_msg) = message.message else {
                             continue;
                         };
-                        let t0 = Instant::now();
-                        let ping = ping_wa_ms(&msg_sock.socket).await;
-                        let creds = msg_sock.socket.creds().await;
-                        let me = creds.me.as_ref().map(|m| m.id.clone());
-                        let reply = format_info(
-                            started_at,
-                            version,
-                            ping,
-                            t0.elapsed().as_secs_f64() * 1000.0,
-                            total,
-                        );
-                        let opts = MessageGenerationOptions {
-                            user_jid: me,
-                            message_id: None,
-                            timestamp: None,
-                            quoted: Some(Box::new(message)),
-                            ephemeral_expiration: None,
-                            mentions: Vec::new(),
-                            view_once: false,
-                            edit: None,
-                            context_info: None,
-                            background_color: None,
-                            font: None,
+                        let Some(text) = extract_text(proto_msg) else {
+                            continue;
                         };
-                        let _ = msg_sock
-                            .send_message(&jid, AnyMessageContent::Text(reply), opts)
-                            .await;
+                        let trimmed = text.trim();
+                        if trimmed.eq_ignore_ascii_case(".info") {
+                            let Some(jid) = message.key.remote_jid.clone() else {
+                                continue;
+                            };
+                            let t0 = Instant::now();
+                            let ping = ping_wa_ms(&msg_sock.socket).await;
+                            let creds = msg_sock.socket.creds().await;
+                            let me = creds.me.as_ref().map(|m| m.id.clone());
+                            let reply = format_info(
+                                started_at,
+                                version,
+                                ping,
+                                t0.elapsed().as_secs_f64() * 1000.0,
+                                total,
+                            );
+                            let opts = MessageGenerationOptions {
+                                user_jid: me,
+                                quoted: Some(Box::new(message)),
+                                ..Default::default()
+                            };
+                            let _ = msg_sock
+                                .send_message(&jid, AnyMessageContent::Text(reply), opts)
+                                .await;
+                        } else if trimmed.eq_ignore_ascii_case(".aihtml") {
+                            let Some(jid) = message.key.remote_jid.clone() else {
+                                continue;
+                            };
+                            let creds = msg_sock.socket.creds().await;
+                            let opts = MessageGenerationOptions {
+                                user_jid: creds.me.as_ref().map(|m| m.id.clone()),
+                                quoted: Some(Box::new(message)),
+                                ..Default::default()
+                            };
+                            let html = "<h2>Baileys-Rust AI HTML</h2><p>Renderizado en privado y grupos sin error 479.</p>";
+                            if let Err(err) = msg_sock
+                                .send_ai_rich_html(&jid, "Baileys-Rust", "HTML Card", html, opts)
+                                .await
+                            {
+                                eprintln!("[.aihtml] error enviando: {}", err);
+                            }
+                        } else if trimmed.eq_ignore_ascii_case(".ainative") {
+                            let Some(jid) = message.key.remote_jid.clone() else {
+                                continue;
+                            };
+                            let creds = msg_sock.socket.creds().await;
+                            let opts = MessageGenerationOptions {
+                                user_jid: creds.me.as_ref().map(|m| m.id.clone()),
+                                quoted: Some(Box::new(message)),
+                                ..Default::default()
+                            };
+                            let builder = AiRichBuilder::new()
+                                .title("Panel Nativo")
+                                .footer("Baileys-Rust")
+                                .disclaimer("Respuesta generada por el bot")
+                                .add_native_html_section(
+                                    "<div style='padding:12px'><h3>Vista Nativa HTML</h3><p>Compatible con 1:1 y grupos</p></div>",
+                                    "https://github.com/LuferOS/Baileys-Rust",
+                                    vec![],
+                                );
+                            if let Err(err) = msg_sock.send_ai_rich(&jid, &builder, opts).await {
+                                eprintln!("[.ainative] error enviando: {}", err);
+                            }
+                        }
                     }
+                    _ => {}
                 }
             }
         });
+
+        messages.socket.start().await?;
 
         let mut reconnect = false;
         while let Ok(ev) = socket_rx.recv().await {

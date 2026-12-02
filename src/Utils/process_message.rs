@@ -292,6 +292,13 @@ fn unwrap_future_proof_mut_step(current: &mut Message, depth: usize) -> &mut Mes
         .is_some()
     {
         9
+    } else if current
+        .bot_forwarded_message
+        .as_ref()
+        .and_then(|w| Borrow::<FutureProofMessage>::borrow(w).message.as_ref())
+        .is_some()
+    {
+        10
     } else {
         0
     };
@@ -345,6 +352,12 @@ fn unwrap_future_proof_mut_step(current: &mut Message, depth: usize) -> &mut Mes
         .unwrap(),
         9 => BorrowMut::<FutureProofMessage>::borrow_mut(
             current.group_status_message_v2.as_mut().unwrap(),
+        )
+        .message
+        .as_mut()
+        .unwrap(),
+        10 => BorrowMut::<FutureProofMessage>::borrow_mut(
+            current.bot_forwarded_message.as_mut().unwrap(),
         )
         .message
         .as_mut()

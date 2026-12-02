@@ -31,7 +31,8 @@
   - [2. Vinculación por Código (`companion_finish`) y Desactivación de QR](#2-vinculación-por-código-companion_finish-y-desactivación-de-qr)
   - [3. Confirmaciones ACK de mensajes (`MessageAck` / `BadAck`)](#3-confirmaciones-ack-de-mensajes-messageack--badack)
   - [4. Temas y Wallpapers en Chats y Grupos (`ChatThemeSetting` / Tipo 34)](#4-temas-y-wallpapers-en-chats-y-grupos-chatthemesetting--tipo-34)
-  - [5. Gestión Multi-Sesión con `SubBotManager`](#5-gestión-multi-sesión-con-subbotmanager)
+  - [5. Mensajes AI Rich y Tarjetas HTML en Privado y Grupos (`AiRichBuilder`)](#5-mensajes-ai-rich-y-tarjetas-html-en-privado-y-grupos-airichbuilder)
+  - [6. Gestión Multi-Sesión con `SubBotManager`](#6-gestión-multi-sesión-con-subbotmanager)
 - [Optimizaciones de Estabilidad y Rendimiento](#optimizaciones-de-estabilidad-y-rendimiento)
 - [Antes en Node.js (Baileys TS) vs Ahora en Rust (`baileys-rs`)](#antes-en-nodejs-baileys-ts-vs-ahora-en-rust-baileys-rs)
 - [Verificación y Pruebas](#verificación-y-pruebas)
@@ -412,7 +413,60 @@ Cuando otro miembro o dispositivo cambia el tema o wallpaper de un chat/grupo, `
 
 ---
 
-### 5. Gestión Multi-Sesión con `SubBotManager`
+### 5. Mensajes AI Rich y Tarjetas HTML en Privado y Grupos (`AiRichBuilder`)
+
+Tanto `send_ai_rich_html`, `send_ai_rich_native_html` como `AiRichBuilder` + `send_ai_rich` funcionan en chats privados (`@s.whatsapp.net` / `@lid`) y en grupos (`@g.us`):
+
+- Envuelven el `AiRichResponseMessage` dentro de `bot_forwarded_message` (`FutureProofMessage` campo 104) junto a `MessageContextInfo` (`device_list_metadata_version = 2`, `message_secret`, `bot_message_secret` y `bot_metadata` con `invoker_jid` y `bot_response_id`), sin inyectar el nodo de stanza `<bot biz_bot="1"/>` que provocaba rechazos **`479` (`smax-invalid`)**.
+- Soportan `MessageGenerationOptions` (`quoted`, `mentions`, `ephemeral_expiration`) directamente sobre la tarjeta interna.
+
+```rust
+use baileys_rs::socket::MessagesSocket;
+use baileys_rs::types::WaMessage;
+use baileys_rs::utils::{AiRichBuilder, MessageGenerationOptions};
+
+async fn send_html_cards(
+    messages: &MessagesSocket,
+    target_jid: &str, // privado "52155...@s.whatsapp.net" o grupo "120363...@g.us"
+    quoted_msg: Option<WaMessage>,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let creds = messages.socket.creds().await;
+    let opts = MessageGenerationOptions {
+        user_jid: creds.me.as_ref().map(|m| m.id.clone()),
+        quoted: quoted_msg.map(Box::new),
+        ..Default::default()
+    };
+
+    // Opción 1: helper directo HTML
+    messages
+        .send_ai_rich_html(
+            target_jid,
+            "Panel del Bot",
+            "Baileys-Rust",
+            "<div><h2>Hola</h2><p>Tarjeta HTML en 1:1 y grupos</p></div>",
+            opts.clone(),
+        )
+        .await?;
+
+    // Opción 2: builder completo con add_native_html_section
+    let builder = AiRichBuilder::new()
+        .title("Vista Nativa HTML")
+        .footer("Baileys-Rust Engine")
+        .disclaimer("Respuesta generada por bot")
+        .add_native_html_section(
+            "<div style='padding:12px'><h3>Bot Card</h3><p>Sin BadAck 479</p></div>",
+            "https://github.com/LuferOS/Baileys-Rust",
+            vec![],
+        );
+
+    messages.send_ai_rich(target_jid, &builder, opts).await?;
+    Ok(())
+}
+```
+
+---
+
+### 6. Gestión Multi-Sesión con `SubBotManager`
 
 [`SubBotManager`](src/Socket/subbots.rs) ya integra suscripción previa a `start()` y desactivación automática de QR cuando `pair_phone` está configurado:
 
@@ -494,8 +548,11 @@ let code = socket.request_pairing_code("573001234567", None).await?;
 Comandos recomendados para validar todo el proyecto de forma local:
 
 ```bash
-# Pruebas unitarias de la librería + compilación del binario y ejemplos principales
-cargo test --lib --bins --example bot --example aura_reed
+# Lint estricto y compilación de librería, binarios y ejemplos configurados
+cargo clippy --all-targets -- -D warnings
+
+# Pruebas unitarias y compilación completa de todos los targets
+cargo test --all-targets
 
 # Pruebas de documentación
 cargo test --doc
@@ -504,7 +561,7 @@ cargo test --doc
 cargo run -- --self-test
 ```
 
-> **Nota sobre `examples/`:** `examples/handler.rs` y `examples/debug.rs` son submódulos internos importados desde `examples/aura_reed.rs` (y `examples/cmd/` contiene submódulos del bot), por lo que no deben compilarse como ejemplos independientes mediante `--all-targets`; utiliza `--example aura_reed` y `--example bot`.
+> **Nota sobre `examples/`:** [`Cargo.toml`](Cargo.toml) configura `autoexamples = false` y declara únicamente `aura_reed` y `bot` como ejemplos ejecutables, de modo que `examples/handler.rs`, `examples/debug.rs` y `examples/cmd/` se analizan correctamente como submódulos internos de `examples/aura_reed.rs` y `--all-targets` funciona sin errores.
 
 ---
 

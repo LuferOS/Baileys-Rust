@@ -3,6 +3,15 @@ name = "baileys-rs"
 version = "0.1.0"
 edition = "2021"
 license = "Apache-2.0"
+autoexamples = false
+
+[[example]]
+name = "aura_reed"
+path = "examples/aura_reed.rs"
+
+[[example]]
+name = "bot"
+path = "examples/bot.rs"
 
 [dependencies]
 aes = "0.8"

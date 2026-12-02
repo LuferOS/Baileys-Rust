@@ -4,11 +4,13 @@ use crate::proto::message::{
     ChatAnimatedWallpaper, ChatCustomImageWallpaper, ChatDefaultWallpaper,
     ChatSolidColorWallpaper, ChatStockImageWallpaper, ChatThemeSetting, ContactMessage,
     ContactsArrayMessage, DocumentMessage, ExtendedTextMessage, FutureProofMessage,
-    GroupInviteMessage, ImageMessage, LocationMessage, PinInChatMessage, PollCreationMessage,
-    ProtocolMessage, ReactionMessage, RequestPhoneNumberMessage, StickerMessage, VideoMessage,
+    GroupInviteMessage, ImageMessage, InteractiveMessage, LocationMessage, PinInChatMessage,
+    PollCreationMessage, ProtocolMessage, ReactionMessage, RequestPhoneNumberMessage,
+    StickerMessage, VideoMessage,
 };
 use crate::proto::{
-    web_message_info, ContextInfo, Message, MessageContextInfo, PollUpdate, Reaction, UserReceipt,
+    web_message_info, AiRichResponseMessage, ContextInfo, Message, MessageContextInfo, PollUpdate,
+    Reaction, UserReceipt,
 };
 use crate::types::{WaMessage, WaMessageKey};
 use crate::utils::crypto::sha256;
@@ -392,7 +394,147 @@ pub fn prepare_disappearing_message_setting_content(ephemeral_expiration: Option
     }
 }
 
+fn unwrap_future_proof_mut_step(msg: &mut Message, depth: usize) -> &mut Message {
+    if depth == 0 {
+        return msg;
+    }
+
+    let branch = if msg
+        .ephemeral_message
+        .as_ref()
+        .and_then(|w| Borrow::<FutureProofMessage>::borrow(w).message.as_ref())
+        .is_some()
+    {
+        1
+    } else if msg
+        .view_once_message
+        .as_ref()
+        .and_then(|w| Borrow::<FutureProofMessage>::borrow(w).message.as_ref())
+        .is_some()
+    {
+        2
+    } else if msg
+        .document_with_caption_message
+        .as_ref()
+        .and_then(|w| Borrow::<FutureProofMessage>::borrow(w).message.as_ref())
+        .is_some()
+    {
+        3
+    } else if msg
+        .view_once_message_v2
+        .as_ref()
+        .and_then(|w| Borrow::<FutureProofMessage>::borrow(w).message.as_ref())
+        .is_some()
+    {
+        4
+    } else if msg
+        .view_once_message_v2_extension
+        .as_ref()
+        .and_then(|w| Borrow::<FutureProofMessage>::borrow(w).message.as_ref())
+        .is_some()
+    {
+        5
+    } else if msg
+        .edited_message
+        .as_ref()
+        .and_then(|w| Borrow::<FutureProofMessage>::borrow(w).message.as_ref())
+        .is_some()
+    {
+        6
+    } else if msg
+        .associated_child_message
+        .as_ref()
+        .and_then(|w| Borrow::<FutureProofMessage>::borrow(w).message.as_ref())
+        .is_some()
+    {
+        7
+    } else if msg
+        .group_status_message
+        .as_ref()
+        .and_then(|w| Borrow::<FutureProofMessage>::borrow(w).message.as_ref())
+        .is_some()
+    {
+        8
+    } else if msg
+        .group_status_message_v2
+        .as_ref()
+        .and_then(|w| Borrow::<FutureProofMessage>::borrow(w).message.as_ref())
+        .is_some()
+    {
+        9
+    } else if msg
+        .bot_forwarded_message
+        .as_ref()
+        .and_then(|w| Borrow::<FutureProofMessage>::borrow(w).message.as_ref())
+        .is_some()
+    {
+        10
+    } else {
+        0
+    };
+
+    let next = match branch {
+        1 => BorrowMut::<FutureProofMessage>::borrow_mut(msg.ephemeral_message.as_mut().unwrap())
+            .message
+            .as_mut()
+            .unwrap(),
+        2 => BorrowMut::<FutureProofMessage>::borrow_mut(msg.view_once_message.as_mut().unwrap())
+            .message
+            .as_mut()
+            .unwrap(),
+        3 => BorrowMut::<FutureProofMessage>::borrow_mut(
+            msg.document_with_caption_message.as_mut().unwrap(),
+        )
+        .message
+        .as_mut()
+        .unwrap(),
+        4 => {
+            BorrowMut::<FutureProofMessage>::borrow_mut(msg.view_once_message_v2.as_mut().unwrap())
+                .message
+                .as_mut()
+                .unwrap()
+        }
+        5 => BorrowMut::<FutureProofMessage>::borrow_mut(
+            msg.view_once_message_v2_extension.as_mut().unwrap(),
+        )
+        .message
+        .as_mut()
+        .unwrap(),
+        6 => BorrowMut::<FutureProofMessage>::borrow_mut(msg.edited_message.as_mut().unwrap())
+            .message
+            .as_mut()
+            .unwrap(),
+        7 => BorrowMut::<FutureProofMessage>::borrow_mut(
+            msg.associated_child_message.as_mut().unwrap(),
+        )
+        .message
+        .as_mut()
+        .unwrap(),
+        8 => BorrowMut::<FutureProofMessage>::borrow_mut(msg.group_status_message.as_mut().unwrap())
+            .message
+            .as_mut()
+            .unwrap(),
+        9 => BorrowMut::<FutureProofMessage>::borrow_mut(
+            msg.group_status_message_v2.as_mut().unwrap(),
+        )
+        .message
+        .as_mut()
+        .unwrap(),
+        10 => BorrowMut::<FutureProofMessage>::borrow_mut(
+            msg.bot_forwarded_message.as_mut().unwrap(),
+        )
+        .message
+        .as_mut()
+        .unwrap(),
+        _ => return msg,
+    };
+
+    unwrap_future_proof_mut_step(BorrowMut::borrow_mut(next), depth - 1)
+}
+
 fn attach_context_info(msg: &mut Message, updater: impl FnOnce(&mut ContextInfo)) {
+    let msg = unwrap_future_proof_mut_step(msg, 5);
+
     if let Some(ref mut m) = msg.extended_text_message {
         let inner: &mut ExtendedTextMessage = BorrowMut::borrow_mut(m);
         let ci = inner
@@ -473,6 +615,18 @@ fn attach_context_info(msg: &mut Message, updater: impl FnOnce(&mut ContextInfo)
         updater(BorrowMut::borrow_mut(ci));
     } else if let Some(ref mut m) = msg.ptv_message {
         let inner: &mut VideoMessage = BorrowMut::borrow_mut(m);
+        let ci = inner
+            .context_info
+            .get_or_insert_with(|| ContextInfo::default().into());
+        updater(BorrowMut::borrow_mut(ci));
+    } else if let Some(ref mut m) = msg.interactive_message {
+        let inner: &mut InteractiveMessage = BorrowMut::borrow_mut(m);
+        let ci = inner
+            .context_info
+            .get_or_insert_with(|| ContextInfo::default().into());
+        updater(BorrowMut::borrow_mut(ci));
+    } else if let Some(ref mut m) = msg.rich_response_message {
+        let inner: &mut AiRichResponseMessage = BorrowMut::borrow_mut(m);
         let ci = inner
             .context_info
             .get_or_insert_with(|| ContextInfo::default().into());
@@ -992,6 +1146,15 @@ pub fn get_content_type(content: &Message) -> Option<&'static str> {
     if content.request_phone_number_message.is_some() {
         return Some("requestPhoneNumberMessage");
     }
+    if content.interactive_message.is_some() {
+        return Some("interactiveMessage");
+    }
+    if content.bot_forwarded_message.is_some() {
+        return Some("botForwardedMessage");
+    }
+    if content.rich_response_message.is_some() {
+        return Some("richResponseMessage");
+    }
     None
 }
 
@@ -1037,7 +1200,8 @@ fn unwrap_future_proof(content: &Message) -> Option<&Message> {
                 .group_status_message_v2
                 .as_ref()
                 .map(Borrow::borrow)
-        });
+        })
+        .or_else(|| content.bot_forwarded_message.as_ref().map(Borrow::borrow));
 
     wrapper.and_then(|w| w.message.as_ref().map(Borrow::borrow))
 }

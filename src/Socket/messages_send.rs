@@ -1433,6 +1433,24 @@ impl MessagesSocket {
         self.send_ai_rich(jid, &builder, options).await
     }
 
+    #[allow(clippy::too_many_arguments)]
+    pub async fn send_ai_rich_native_html(
+        &self,
+        jid: &str,
+        title: impl Into<String>,
+        footer: impl Into<String>,
+        html: impl Into<String>,
+        url: impl Into<String>,
+        trusted_sources: Vec<String>,
+        options: MessageGenerationOptions,
+    ) -> Result<WaMessage, MessagesSendError> {
+        let builder = crate::utils::AiRichBuilder::new()
+            .title(title)
+            .footer(footer)
+            .add_native_html_section(html, url, trusted_sources);
+        self.send_ai_rich(jid, &builder, options).await
+    }
+
     pub async fn send_chat_theme_setting(
         &self,
         jid: &str,
@@ -1655,6 +1673,62 @@ mod tests {
         let norm_wrapped = normalize_message_content(&wrapped_theme);
         assert_eq!(get_media_type(&norm_wrapped), "chat_theme");
         assert_eq!(get_message_type(&wrapped_theme), "media");
+    }
+
+    #[test]
+    fn test_ai_rich_html_envelope_and_no_479_stanza_for_dm_and_group() {
+        use crate::utils::{
+            extract_experimental_nodes, generate_wa_message, is_real_message, AiRichBuilder,
+        };
+
+        let msg = AiRichBuilder::new()
+            .title("Panel Bot")
+            .footer("Baileys-Rust")
+            .disclaimer("Contenido generado por bot")
+            .add_native_html_section(
+                "<h1>Hola</h1>",
+                "https://example.com",
+                vec!["https://example.com".to_string()],
+            )
+            .build_message();
+
+        assert_eq!(
+            crate::utils::get_content_type(&msg),
+            Some("botForwardedMessage")
+        );
+        assert_eq!(get_message_type(&msg), "text");
+        assert_eq!(get_media_type(&msg), "");
+
+        // Must never emit `<bot biz_bot="1"/>` on E2EE stanza (causes SMAX error 479).
+        assert!(extract_experimental_nodes(&msg).is_empty());
+
+        let group_opts = MessageGenerationOptions {
+            user_jid: Some("5215511111111@s.whatsapp.net".to_string()),
+            mentions: vec!["5215522222222@s.whatsapp.net".to_string()],
+            ephemeral_expiration: Some(86_400),
+            ..Default::default()
+        };
+        let wa_msg =
+            generate_wa_message("120363000123@g.us", AnyMessageContent::Raw(msg), &group_opts)
+                .unwrap();
+        assert!(is_real_message(&wa_msg));
+
+        let inner = wa_msg
+            .message
+            .as_ref()
+            .unwrap()
+            .bot_forwarded_message
+            .as_ref()
+            .unwrap()
+            .message
+            .as_deref()
+            .unwrap()
+            .rich_response_message
+            .as_deref()
+            .unwrap();
+        let ci = inner.context_info.as_ref().unwrap();
+        assert_eq!(ci.expiration, Some(86_400));
+        assert_eq!(ci.mentioned_jid, vec!["5215522222222@s.whatsapp.net"]);
     }
 
     #[test]

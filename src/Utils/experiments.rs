@@ -425,31 +425,47 @@ pub fn build_rich_response_message(input: &RichResponseInput) -> Message {
     };
 
     attach_experimental_context(Message {
-        rich_response_message: Some(rich.into()),
+        bot_forwarded_message: Some(
+            FutureProofMessage {
+                message: Some(Box::new(Message {
+                    rich_response_message: Some(rich.into()),
+                    ..Default::default()
+                })),
+            }
+            .into(),
+        ),
         ..Default::default()
     })
 }
 
+fn unwrap_future_proof_once(msg: &Message) -> Option<&Message> {
+    let wrapper: Option<&FutureProofMessage> = msg
+        .ephemeral_message
+        .as_ref()
+        .map(Borrow::borrow)
+        .or_else(|| msg.view_once_message.as_ref().map(Borrow::borrow))
+        .or_else(|| msg.view_once_message_v2.as_ref().map(Borrow::borrow))
+        .or_else(|| {
+            msg.view_once_message_v2_extension
+                .as_ref()
+                .map(Borrow::borrow)
+        })
+        .or_else(|| msg.document_with_caption_message.as_ref().map(Borrow::borrow))
+        .or_else(|| msg.edited_message.as_ref().map(Borrow::borrow))
+        .or_else(|| msg.bot_forwarded_message.as_ref().map(Borrow::borrow));
+    wrapper.and_then(|w| w.message.as_ref().map(Borrow::borrow))
+}
+
 fn unwrap_future_proof(msg: &Message) -> &Message {
-    if let Some(ref vo) = msg.view_once_message {
-        let inner: &FutureProofMessage = Borrow::borrow(vo);
-        if let Some(ref m) = inner.message {
-            return Borrow::borrow(m);
+    let mut current = msg;
+    for _ in 0..5 {
+        if let Some(inner) = unwrap_future_proof_once(current) {
+            current = inner;
+        } else {
+            break;
         }
     }
-    if let Some(ref vo) = msg.view_once_message_v2 {
-        let inner: &FutureProofMessage = Borrow::borrow(vo);
-        if let Some(ref m) = inner.message {
-            return Borrow::borrow(m);
-        }
-    }
-    if let Some(ref vo) = msg.view_once_message_v2_extension {
-        let inner: &FutureProofMessage = Borrow::borrow(vo);
-        if let Some(ref m) = inner.message {
-            return Borrow::borrow(m);
-        }
-    }
-    msg
+    current
 }
 
 pub fn extract_experimental_nodes(msg: &Message) -> Vec<BinaryNode> {
@@ -498,14 +514,9 @@ pub fn extract_experimental_nodes(msg: &Message) -> Vec<BinaryNode> {
         });
     }
 
-    if target.rich_response_message.is_some() {
-        nodes.push(BinaryNode {
-            tag: "bot".to_string(),
-            attrs: BinaryNodeAttributes::from([("biz_bot".to_string(), "1".to_string())]),
-            content: None,
-        });
-    }
-
+    // Do NOT inject `<bot biz_bot="1"/>` on E2EE `richResponseMessage` / `botForwardedMessage`
+    // stanzas: WhatsApp SMAX rejects user-sent stanzas containing `<bot biz_bot="1"/>` with
+    // error 479 (`smax-invalid`). Rich AI messages travel inside the encrypted protobuf payload.
     nodes
 }
 
@@ -529,7 +540,7 @@ mod tests {
     }
 
     #[test]
-    fn test_rich_response_blocks_and_bot_node() {
+    fn test_rich_response_blocks_and_no_invalid_bot_stanza() {
         let msg = build_rich_response_message(&RichResponseInput {
             blocks: vec![
                 RichBlock::Text("Diagnostico".to_string()),
@@ -548,8 +559,11 @@ mod tests {
                 },
             ],
         });
+        assert!(msg.bot_forwarded_message.is_some());
         let nodes = extract_experimental_nodes(&msg);
-        assert_eq!(nodes.len(), 1);
-        assert_eq!(nodes[0].tag, "bot");
+        assert!(
+            nodes.is_empty(),
+            "rich_response_message must not inject <bot biz_bot=\"1\"/> that causes error 479"
+        );
     }
 }
