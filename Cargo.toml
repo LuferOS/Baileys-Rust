@@ -1,0 +1,65 @@
+[package]
+name = "baileys-rs"
+version = "0.2.0"
+edition = "2021"
+license = "Apache-2.0"
+autoexamples = false
+
+[[example]]
+name = "aura_reed"
+path = "examples/aura_reed.rs"
+
+[[example]]
+name = "bot"
+path = "examples/bot.rs"
+
+[[example]]
+name = "quickstart"
+path = "examples/quickstart.rs"
+
+[[example]]
+name = "readme_snippets_1"
+path = "examples/readme_snippets_1.rs"
+
+[[example]]
+name = "readme_snippets_2"
+path = "examples/readme_snippets_2.rs"
+
+[dependencies]
+aes = "0.8"
+aes-gcm = "0.10"
+base64 = "0.22"
+bytes = "1"
+cbc = { version = "0.1", features = ["alloc"] }
+cipher = { version = "0.4", features = ["alloc", "block-padding"] }
+ctr = "0.9"
+curve25519-dalek = "4"
+flate2 = "1"
+futures-util = "0.3"
+hkdf = "0.12"
+hmac = "0.12"
+md-5 = "0.10"
+pbkdf2 = { version = "0.12", features = ["hmac"] }
+prost = "0.13"
+qrcode = "0.14"
+rand = "0.8"
+reqwest = { version = "0.12", default-features = false, features = ["json", "http2", "rustls-tls-webpki-roots"] }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+thiserror = "2"
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time", "fs", "net", "process", "io-util"] }
+tokio-tungstenite = { version = "0.24", default-features = false, features = ["connect", "handshake", "rustls-tls-webpki-roots"] }
+x25519-dalek = { version = "2", features = ["static_secrets"] }
+
+[build-dependencies]
+prost-build = "0.13"
+protox = "0.7"
+
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+debug = false
+strip = true
